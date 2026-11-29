@@ -33,7 +33,9 @@ racing the reviewer cannot pair one revision's review with another's head.
 
 It marks each prior finding RESOLVED, UNRESOLVED, or WITHDRAWN, so a correct
 rebuttal can clear a finding without a commit. When nothing actionable remains
-it reports CLEARED. A second comment tracks the tally.
+it reports CLEARED. A second comment tracks the tally after a persona comment is
+saved. If a review attempt produces no result, the tick log records the failure
+and the reviewer retries in a later tick.
 
 The reviewer posts comments only and never approves a pull request.
 
@@ -84,7 +86,8 @@ docker compose up -d
 docker compose logs -f
 ```
 
-Run it on one host only; stop the systemd timer first if you used `install.sh`.
+Run one reviewer instance for the GitHub account. Before starting Docker, stop
+any existing systemd timer or macOS LaunchAgent for that reviewer.
 
 | Container | Runs | Holds |
 | --- | --- | --- |

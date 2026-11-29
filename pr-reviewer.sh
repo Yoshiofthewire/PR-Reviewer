@@ -857,8 +857,6 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
         fi
         cat "${parts[$k]}"
       } >"$WORK_DIR/prompt.$tag"
-      # A failed pass must not inherit the verdict seeded from the old comment: the
-      # summary would otherwise report it at the new head as if this head was reviewed.
       run_persona "$persona" "$dir" "$WORK_DIR/prompt.$tag" >"$WORK_DIR/output.$tag" || { passed=""; break; }
       out=$(cat "$WORK_DIR/output.$tag")
       [[ -n $out ]] || { passed=""; break; }
@@ -867,16 +865,14 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       stripped+="$(strip_verdict "$out")"$'\n'
     done
     if [[ -z $passed ]]; then
-      log_pr '' "$repo#$number" "$persona: FAILED after $((SECONDS - t0))s"
-      VERDICTS[$persona]=failed
+      log_pr '' "$repo#$number" "$persona: FAILED at ${head_sha:0:8} after $((SECONDS - t0))s; no verdict"
+      VERDICTS[$persona]=""
       rc=1
       continue
     fi
     # Source left unreviewed means the change was not fully seen.
     [[ -n $incomplete ]] && verdict=open
     log_pr '' "$repo#$number" "$persona: $verdict after $((SECONDS - t0))s"
-    VERDICTS[$persona]=$verdict
-    summary_signatures+="$(signature "$REVIEW_MODEL" "${PERSONA_SKILL[$persona]}")"$'\n'
     if [[ $persona == security && $IS_PUBLIC == 1 ]]; then
       report_ref=$(deliver_full_finding "$repo" "$number" "$head_sha" "$verdict" "$stripped") ||
         rc=1
@@ -886,25 +882,33 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     fi
     render_comment "$persona" "$REVIEW_MODEL" "$head_sha" "${newest:-$NO_REPLIES}" "$verdict" \
       "$body$truncated" "$fp" >"$WORK_DIR/body.$tag"
-    upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag" || rc=1
+    if upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag"; then
+      VERDICTS[$persona]=$verdict
+      summary_signatures+="$(signature "$REVIEW_MODEL" "${PERSONA_SKILL[$persona]}")"$'\n'
+    else
+      VERDICTS[$persona]=""
+      rc=1
+    fi
   done
 
-  # Tally from VERDICTS, not from a re-fetch: under DRY_RUN nothing was posted,
-  # and a re-fetch would report 0/3 every time.
-  for persona in "${PERSONA_ORDER[@]}"; do
-    verdict="${VERDICTS[$persona]}"
-    [[ $verdict == cleared ]] && cleared=$((cleared + 1))
-    lines+="- $persona: ${verdict:-not yet reviewed}"$'\n'
-  done
-  pc=$(persona_comment "$comments" summary "$runner")
-  url=$(jq -r '.url // empty' <<<"${pc:-null}")
-  render_summary "$head_sha" "${newest:-$NO_REPLIES}" "$cleared" "$lines" >"$WORK_DIR/body.$tag"
-  printf '\n---\n%s\n' "${summary_signatures:-$(signature "$REVIEW_MODEL" pr-reviewer)}" >>"$WORK_DIR/body.$tag"
-  upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag" || rc=1
+  # Only move the summary when a persona publishes a result. Model and
+  # publication failures stay in the tick log and leave the PR eligible for retry.
+  if [[ -n $summary_signatures ]]; then
+    for persona in "${PERSONA_ORDER[@]}"; do
+      verdict="${VERDICTS[$persona]}"
+      [[ $verdict == cleared ]] && cleared=$((cleared + 1))
+      lines+="- $persona: ${verdict:-not yet reviewed}"$'\n'
+    done
+    pc=$(persona_comment "$comments" summary "$runner")
+    url=$(jq -r '.url // empty' <<<"${pc:-null}")
+    render_summary "$head_sha" "${newest:-$NO_REPLIES}" "$cleared" "$lines" >"$WORK_DIR/body.$tag"
+    printf '\n---\n%s\n' "$summary_signatures" >>"$WORK_DIR/body.$tag"
+    upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag" || rc=1
+  fi
 
   [[ -n $advisory ]] && wait "$advisory"
 
-  log_pr 'done' "$repo#$number" "$cleared/${#PERSONA_ORDER[@]} personas cleared"
+  [[ -n $summary_signatures ]] && log_pr 'done' "$repo#$number" "$cleared/${#PERSONA_ORDER[@]} personas cleared"
   return $rc
 }
 

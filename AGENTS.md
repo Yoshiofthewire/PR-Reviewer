@@ -50,9 +50,8 @@
   `pr-reviewer.sh` talks to GitHub.
 - In Docker the GitHub token lives in `GH_CONFIG_DIR`, never in the environment,
   and `HIDE_FROM_MODELS` masks that directory from both model CLIs.
-- A persona run that fails or returns nothing is `failed` in the summary. The
-  summary is written at the current head, so it never carries a verdict from an
-  earlier head.
+- Advance the summary after a persona comment is saved. Record failed review
+  attempts in the tick log and leave the head eligible for retry.
 - Findings carry severity, a changed-file location, failure mode, fix direction,
   and verification.
 - Every comment, note, or reply posted into a pull request must identify the

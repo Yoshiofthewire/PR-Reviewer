@@ -1012,20 +1012,21 @@ contains "tally reflects the reopened verdict" "$OUT_B" '0/1 personas cleared'
 contains "private repo publishes the finding in full (no redaction)" "$OUT_B" 'SECRETDETAIL'
 lacks "DRY_RUN never invokes gh with --method (test B)" "$(cat "$STUB_GH_LOG")" '--method'
 
-# --- Test C: cleared against an older head, then the re-review fails. The
-# summary is written at the new head, so it must not carry the old verdict. ---
+# --- Test C: a failed re-review leaves both GitHub comments at their prior head.
 cp "$STUB/bin/claude" "$STUB/claude.ok"
 printf '#!/usr/bin/env bash\necho "$*" >>"$STUB_CLAUDE_LOG"\nexit 1\n' >"$STUB/bin/claude"
 : >"$STUB_CLAUDE_LOG"
-
-OUT_C=$(review_pr yoshi/alpha 1 yoshi 2>/dev/null)
+: >"$STUB_GH_LOG"
+DRY_RUN="" rc "a failed re-review propagates" 1 review_pr yoshi/alpha 1 yoshi 2>"$STUB/failed-review.err"
 
 contains "a failed re-review is attempted" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
-contains "a failed re-review is reported as failed" "$OUT_C" '- security: failed'
-contains "a failed re-review is not counted as cleared" "$OUT_C" '0/1 personas cleared'
-lacks "a failed re-review does not carry the old cleared verdict to the new head" "$OUT_C" \
-  'persona=summary head=abc123 seen='"$NO_REPLIES"' verdict=cleared'
+contains "a failed re-review is logged" "$(cat "$STUB/failed-review.err")" 'security: FAILED'
+lacks "a failed re-review makes no GitHub write" "$(cat "$STUB_GH_LOG")" '--method'
 cp "$STUB/claude.ok" "$STUB/bin/claude"
+
+: >"$STUB_GH_LOG"
+DRY_RUN="" STUB_POST_FAIL=1 rc "a failed persona write propagates" 1 review_pr yoshi/alpha 1 yoshi 2>/dev/null
+eq "a failed persona write prevents the summary write" 1 "$(grep -c '^api --method' "$STUB_GH_LOG")"
 
 # --- Settle window, carried-forward reviews, and check mode ---
 printf 'auth/verify.go\tmodified\t%s\t\n' 1111111111111111111111111111111111111111 >"$STUB/files1.tsv"
@@ -1060,8 +1061,10 @@ contains "a mode change alone is reviewed" "$(cat "$STUB_CLAUDE_LOG")" 'security
 
 export STUB_FILES_FILE="$STUB/files2.tsv"
 : >"$STUB_CLAUDE_LOG"
-rc "check mode reports a PR that needs a review" 4 review_pr yoshi/alpha 1 yoshi check
+: >"$STUB_GH_LOG"
+DRY_RUN="" rc "check mode reports a PR that needs a review" 4 review_pr yoshi/alpha 1 yoshi check
 eq "check mode makes no model call" '' "$(cat "$STUB_CLAUDE_LOG")"
+lacks "check mode writes no comment for an unreviewed change" "$(cat "$STUB_GH_LOG")" '--method'
 CHANGED_OUT=$(review_pr yoshi/alpha 1 yoshi)
 contains "a change to the PR's own files is reviewed" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
 contains "the new review records the new fingerprint" "$CHANGED_OUT" "files=$FP2 -->"
