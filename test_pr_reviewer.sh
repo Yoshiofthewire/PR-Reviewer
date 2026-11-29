@@ -231,7 +231,8 @@ case "$1 $2" in
  {"repository":{"nameWithOwner":"orgone/gamma"},"number":3,"updatedAt":"2026-08-26T11:00:00Z","title":"Gamma","isDraft":false},
  {"repository":{"nameWithOwner":"yoshi/skipme"},"number":4,"updatedAt":"2026-08-26T13:00:00Z","title":"Skip","isDraft":false},
  {"repository":{"nameWithOwner":"yoshi/wip"},"number":5,"updatedAt":"2026-08-26T14:00:00Z","title":"Work in progress","isDraft":true},
- {"repository":{"nameWithOwner":"yoshi/alpha"},"number":6,"updatedAt":"2026-08-26T09:00:00Z","title":"chore(deps): bump alpine","isDraft":false,"author":{"login":"dependabot[bot]","type":"Bot"}}
+ {"repository":{"nameWithOwner":"yoshi/alpha"},"number":6,"updatedAt":"2026-08-26T09:00:00Z","title":"chore(deps): bump alpine","isDraft":false,"author":{"login":"dependabot[bot]","type":"Bot"}},
+ {"repository":{"nameWithOwner":"yoshi/alpha"},"number":7,"updatedAt":"2026-08-26T08:00:00Z","title":"release v1","isDraft":false,"author":{"login":"ky-bot-omatic[bot]","type":"Bot"}}
 ]
 JSON
     ;;
@@ -354,6 +355,21 @@ OPTIN=$(discover_prs 2>/dev/null)
 contains "REVIEW_BOT_PRS=1 puts bot PRs back in the queue" "$OPTIN" 'yoshi/alpha	6'
 # shellcheck disable=SC2034  # read by discover_prs
 REVIEW_BOT_PRS=""
+
+# --- REVIEW_BOT_LOGINS admits named bots only ---
+for trusted in 'ky-bot-omatic' 'app/ky-bot-omatic' 'renovate, ky-bot-omatic[bot]'; do
+  # shellcheck disable=SC2034  # read by discover_prs
+  REVIEW_BOT_LOGINS=$trusted
+  TRUSTOUT=$(discover_prs 2>/dev/null)
+  contains "REVIEW_BOT_LOGINS='$trusted' admits the App's PR" "$TRUSTOUT" 'yoshi/alpha	7'
+  lacks "REVIEW_BOT_LOGINS='$trusted' still skips dependabot" "$TRUSTOUT" 'yoshi/alpha	6'
+done
+# shellcheck disable=SC2034  # read by discover_prs
+REVIEW_BOT_LOGINS='ky-bot'
+lacks "a prefix of a trusted login does not match" "$(discover_prs 2>/dev/null)" 'yoshi/alpha	7'
+# shellcheck disable=SC2034  # read by discover_prs
+REVIEW_BOT_LOGINS=""
+lacks "with no allowlist the App's PR is skipped" "$(discover_prs 2>/dev/null)" 'yoshi/alpha	7'
 
 # --- the CLI's startup chatter must not reach the tick log on success ---
 cat >"$STUB/bin/claude" <<'STUBEOF'

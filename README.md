@@ -119,6 +119,7 @@ gateway key is in the environment of the model CLIs and is not hidden from them.
 | --- | --- | --- |
 | `REPOSITORIES` | empty | Comma-separated allowlist; empty means all |
 | `EXCLUDE_REPOSITORIES` | empty | Comma-separated denylist; wins over the allowlist |
+| `REVIEW_BOT_LOGINS` | empty | Comma-separated bot logins whose PRs are reviewed anyway, such as your own GitHub App (`my-app` matches `my-app[bot]` and `app/my-app`); other bots stay skipped. `REVIEW_BOT_PRS=1` reviews every bot |
 | `MAX_PRS_PER_TICK` | 5 | Pull requests reviewed per tick; up-to-date and settling ones do not count, and only PRs that need a review are deferred; `--all` lifts the cap for one run |
 | `REVIEW_JOBS` | 3 | Reviews run at once |
 | `SETTLE_SECONDS` | 300 | Quiet time after the last push, comment, or review before a pull request is reviewed |
