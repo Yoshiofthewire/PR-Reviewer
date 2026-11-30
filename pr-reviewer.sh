@@ -121,6 +121,18 @@ status_event() { # status_event <action> <repo#number> <detail>
     >>"$STATUS_DIR/events.jsonl"
 }
 
+# gh reports an App author as app/<slug> or <slug>[bot]; compare the bare slug.
+bot_trusted() {
+  local login=${1#app/} trusted t
+  login=${login%\[bot\]}
+  IFS=, read -ra trusted <<<"${REVIEW_BOT_LOGINS:-}"
+  for t in "${trusted[@]}"; do
+    t=${t// /}; t=${t#app/}
+    [[ -n $t && $login == "${t%\[bot\]}" ]] && return 0
+  done
+  return 1
+}
+
 discover_prs() {
   local owners=() owner args=() kept=0 owners_raw repo number updated title
   owners_raw=$(resolve_owners) || return 1
@@ -150,8 +162,9 @@ discover_prs() {
     fi
     # Dependency bumps cost a full security review and tell you nothing.
     # Keyed on author type, not login, so renovate and *-preview[bot] match too.
-    if [[ $authortype == Bot && -z ${REVIEW_BOT_PRS:-} ]]; then
-      log_pr skip "$repo#$number" "authored by $author (bot; REVIEW_BOT_PRS=1 to include)"
+    # REVIEW_BOT_LOGINS (comma-separated) lets trusted bots, such as our own GitHub App, through.
+    if [[ $authortype == Bot && -z ${REVIEW_BOT_PRS:-} ]] && ! bot_trusted "$author"; then
+      log_pr skip "$repo#$number" "authored by $author (bot; REVIEW_BOT_PRS=1 or REVIEW_BOT_LOGINS to include)"
       skipped=$((skipped + 1))
       continue
     fi
