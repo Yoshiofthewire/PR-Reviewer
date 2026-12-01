@@ -926,7 +926,8 @@ case "$1 $2" in
     esac ;;
   "api --method")
     [[ -n ${STUB_POST_FAIL:-} ]] && exit 1
-    for a; do [[ -f $a ]] && cat "$a" >>"$STUB_GH_LOG"; done ;;
+    for a; do [[ -f $a ]] && cat "$a" >>"$STUB_GH_LOG"; done
+    exit 0 ;;
 esac
 STUBEOF
 chmod +x "$STUB/bin/gh"
@@ -1270,20 +1271,37 @@ export DRY_RUN=1
 # --- an up-to-date PR reports rc 2, and explains itself only under VERBOSE ---
 # Security already carries the current head and has seen every reply, so
 # nothing is pending and review_pr must return early without invoking claude.
-cat >"$STUB/comments-current.json" <<'JSON'
-[
- {"id":1,"url":"u1","updated_at":"2026-08-26T09:00:00Z","user":{"login":"yoshi"},
-  "body":"<!-- pr-reviewer persona=security head=abc123 seen=1970-01-01T00:00:00Z verdict=cleared -->\nok"}
-]
-JSON
+CURRENT_PERSONA=$(render_comment security "$CODEX_MODEL" abc123 "$NO_REPLIES" cleared 'ok')
+CURRENT_SUMMARY="$(render_summary abc123 "$NO_REPLIES" 1 '- security: cleared'$'\n')"$'\n\n---\n'"$(signature "$CODEX_MODEL" security-audit)"
+summary_fixture() { # summary_fixture <summary-body>; writes the comments a tick reads
+  jq -n --arg p "$CURRENT_PERSONA" --arg s "$1" '[
+    {id:1, url:"u1", updated_at:"2026-08-26T09:00:00Z", user:{login:"yoshi"}, body:$p},
+    {id:2, url:"u2", updated_at:"2026-08-26T09:00:00Z", user:{login:"yoshi"}, body:$s}]' \
+    >"$STUB/comments-current.json"
+}
+summary_fixture "$CURRENT_SUMMARY"
 export STUB_COMMENTS_FILE="$STUB/comments-current.json"
 : >"$STUB_CLAUDE_LOG"
 
 VERBOSE="" rc "an up-to-date PR returns 2, not 0" 2 review_pr yoshi/alpha 1 yoshi
 eq "an up-to-date PR never invokes claude" "" "$(cat "$STUB_CLAUDE_LOG")"
 
-QUIET=$(VERBOSE="" review_pr yoshi/alpha 1 yoshi 2>&1 >/dev/null)
-eq "the steady-state skip stays quiet by default" "" "$QUIET"
+QUIET=$(VERBOSE="" review_pr yoshi/alpha 1 yoshi 2>&1)
+eq "the steady-state skip stays quiet and rewrites nothing" "" "$QUIET"
+
+# --- the persona comment was saved but its summary write failed: the summary
+# still names the old head. The next tick repairs it without a model call. ---
+summary_fixture "${CURRENT_SUMMARY/head=abc123/head=oldsha}"
+: >"$STUB_GH_LOG"
+DRY_RUN="" STUB_POST_FAIL=1 rc "a failed summary repair propagates" 1 review_pr yoshi/alpha 1 yoshi 2>"$STUB/repair.err"
+DRY_RUN="" rc "the next tick repairs the summary and reports up to date" 2 review_pr yoshi/alpha 1 yoshi 2>>"$STUB/repair.err"
+eq "the summary repair is retried after a failed write" 2 "$(grep -c '^api --method PATCH u2' "$STUB_GH_LOG")"
+REPAIR=$(review_pr yoshi/alpha 1 yoshi 2>/dev/null)
+contains "the repaired summary names the current head" "$REPAIR" 'persona=summary head=abc123'
+contains "the repaired summary tallies the saved verdict" "$REPAIR" '1/1 personas cleared'
+contains "the repaired summary signs as the persona's model" "$REPAIR" "$(signature "$CODEX_MODEL" security-audit)"
+eq "a summary repair never invokes claude" "" "$(cat "$STUB_CLAUDE_LOG")"
+summary_fixture "$CURRENT_SUMMARY"
 
 LOUD=$(VERBOSE=1 review_pr yoshi/alpha 1 yoshi 2>&1 >/dev/null)
 contains "VERBOSE names the up-to-date PR" "$LOUD" 'yoshi/alpha#1'

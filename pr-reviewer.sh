@@ -672,15 +672,44 @@ split_overflow() { # split_overflow <max-bytes> <dir> <tag>
     END { flush() }'
 }
 
+# Tally the persona comments saved at <head> into the summary comment, signed by
+# the models that wrote them. Rewritten only when it differs from what is posted,
+# so a summary write that failed after its persona comment was saved is repaired
+# on a later tick without another model call. With no persona saved at <head>,
+# the summary is left where it is. Reads review_pr's VERDICTS, ST_HEAD and BODY.
+# Returns 0 current or written, 1 write failed.
+sync_summary() { # sync_summary <repo> <number> <head> <seen> <summary-comment-json> <scratch-file>
+  local repo="$1" number="$2" head="$3" seen="$4" current="$5" file="$6"
+  local persona verdict sig lines="" sigs="" cleared=0
+  for persona in "${PERSONA_ORDER[@]}"; do
+    verdict=""
+    if [[ ${ST_HEAD[$persona]} == "$head" ]]; then
+      verdict=${VERDICTS[$persona]}
+      sig=$(grep -x '\*.* on behalf of Yoshi\*' <<<"${BODY[$persona]}" | tail -n1)
+      sigs+="${sig:-$(signature "$REVIEW_MODEL" "${PERSONA_SKILL[$persona]}")}"$'\n'
+    fi
+    [[ $verdict == cleared ]] && cleared=$((cleared + 1))
+    lines+="- $persona: ${verdict:-not yet reviewed}"$'\n'
+  done
+  [[ -n $sigs ]] || return 0
+  {
+    render_summary "$head" "$seen" "$cleared" "$lines"
+    printf '\n---\n%s\n' "$sigs"
+  } >"$file"
+  [[ $(jq -r '.body // ""' <<<"${current:-null}") == "$(cat "$file")" ]] && return 0
+  upsert_comment "$repo" "$number" "$(jq -r '.url // empty' <<<"${current:-null}")" "$file" ||
+    return 1
+  log_pr 'done' "$repo#$number" "$cleared/${#PERSONA_ORDER[@]} personas cleared"
+}
+
 review_pr() { # review_pr <repo> <number> <runner-login> [check]
   local repo="$1" number="$2" runner="$3" mode="${4:-}"
   local REVIEW_MODEL="$CODEX_MODEL"
   [[ $REVIEW_BACKEND == claude ]] && REVIEW_MODEL="$CLAUDE_MODEL"
   local head_sha comments threads reviews replies newest dir persona pc body_text
   local -a parts
-  local prior url out verdict body stripped report_ref cleared=0 lines="" truncated="" omitted omitted_source="" incomplete="" extra i k passed changed rc=0 repo_json
+  local prior url out verdict body stripped report_ref summary truncated="" omitted omitted_source="" incomplete="" extra i k passed changed rc=0 repo_json
   local t0 meta updated age fp base_sha advisory=""
-  local summary_signatures=""
   # Fixed once: background reviews share $$, and $BASHPID changes inside $(...).
   local tag=$BASHPID
   local -A VERDICTS=() ST_HEAD=() ST_SEEN=() ST_FP=() BODY=() URL=()
@@ -730,6 +759,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     needs_review "${ST_HEAD[$persona]}" "${ST_SEEN[$persona]}" "$head_sha" "$newest" &&
       pending+=("$persona")
   done
+  summary=$(persona_comment "$comments" summary "$runner")
   # Return 2, not 0, so the tick can count "nothing to do" apart from "reviewed".
   if [[ ${#pending[@]} -eq 0 ]]; then
     [[ -n ${VERBOSE:-} ]] && log_pr skip "$repo#$number" \
@@ -738,7 +768,11 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       status_event current "$repo#$number" \
         "$persona: ${VERDICTS[$persona]:-not yet reviewed} at ${head_sha:0:8}"
     done
-    return 2
+    out=$(mktemp) || return 1
+    sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" "$out" || rc=1
+    rm -f "$out"
+    [[ $rc -eq 0 ]] && return 2
+    return 1
   fi
 
   # A PR mid-push or mid-reply gets one review once it goes quiet, not one per
@@ -762,12 +796,20 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     body+=$'\n'"${BODY[$persona]#*$'\n'}"
     out=$(mktemp) || return 1
     printf '%s\n' "$body" >"$out"
-    upsert_comment "$repo" "$number" "${URL[$persona]}" "$out" || rc=1
+    if upsert_comment "$repo" "$number" "${URL[$persona]}" "$out"; then
+      ST_HEAD[$persona]=$head_sha
+      BODY[$persona]=$body
+    else
+      rc=1
+    fi
     rm -f "$out"
     log_pr carry "$repo#$number" "$persona: changed files unchanged at ${head_sha:0:8}; review carried forward"
     status_event current "$repo#$number" "$persona: ${VERDICTS[$persona]:-not yet reviewed} at ${head_sha:0:8}"
   done
   if [[ ${#kept[@]} -eq 0 ]]; then
+    out=$(mktemp) || return 1
+    sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" "$out" || rc=1
+    rm -f "$out"
     [[ $rc -eq 0 ]] && return 2
     return 1
   fi
@@ -866,7 +908,6 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     done
     if [[ -z $passed ]]; then
       log_pr '' "$repo#$number" "$persona: FAILED at ${head_sha:0:8} after $((SECONDS - t0))s; no verdict"
-      VERDICTS[$persona]=""
       rc=1
       continue
     fi
@@ -884,31 +925,19 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       "$body$truncated" "$fp" >"$WORK_DIR/body.$tag"
     if upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag"; then
       VERDICTS[$persona]=$verdict
-      summary_signatures+="$(signature "$REVIEW_MODEL" "${PERSONA_SKILL[$persona]}")"$'\n'
+      ST_HEAD[$persona]=$head_sha
+      BODY[$persona]=$(cat "$WORK_DIR/body.$tag")
     else
-      VERDICTS[$persona]=""
       rc=1
     fi
   done
 
-  # Only move the summary when a persona publishes a result. Model and
+  # The summary moves only with persona comments saved at this head. Model and
   # publication failures stay in the tick log and leave the PR eligible for retry.
-  if [[ -n $summary_signatures ]]; then
-    for persona in "${PERSONA_ORDER[@]}"; do
-      verdict="${VERDICTS[$persona]}"
-      [[ $verdict == cleared ]] && cleared=$((cleared + 1))
-      lines+="- $persona: ${verdict:-not yet reviewed}"$'\n'
-    done
-    pc=$(persona_comment "$comments" summary "$runner")
-    url=$(jq -r '.url // empty' <<<"${pc:-null}")
-    render_summary "$head_sha" "${newest:-$NO_REPLIES}" "$cleared" "$lines" >"$WORK_DIR/body.$tag"
-    printf '\n---\n%s\n' "$summary_signatures" >>"$WORK_DIR/body.$tag"
-    upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag" || rc=1
-  fi
+  sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" \
+    "$WORK_DIR/body.$tag" || rc=1
 
   [[ -n $advisory ]] && wait "$advisory"
-
-  [[ -n $summary_signatures ]] && log_pr 'done' "$repo#$number" "$cleared/${#PERSONA_ORDER[@]} personas cleared"
   return $rc
 }
 
