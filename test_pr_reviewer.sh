@@ -794,6 +794,17 @@ eq "the runner's own inline reply counts as a reply" '2026-08-26T15:00:00Z' \
 eq "an empty source contributes nothing" "" \
   "$(newest_reply "$(merge_reply_sources '[]' '' '')" "$RUNNER")"
 
+# Three pages of 50 kB bodies exceed Linux's per-argument limit after flattening.
+LARGE_PAGE=$(jq -cn '[{body: ("x" * 50000)}]')
+LARGE_PAGES=$(printf '%s\n' "$LARGE_PAGE" "$LARGE_PAGE" "$LARGE_PAGE")
+for source_index in 0 1 2; do
+  sources=('[]' '[]' '[]')
+  sources[$source_index]=$LARGE_PAGES
+  merged=$(merge_reply_sources "${sources[@]}")
+  eq "source $source_index preserves all three large replies" 'true' \
+    "$(jq 'length == 3 and all(.[]; .body | endswith("x" * 50000))' <<<"$merged")"
+done
+
 # gh --paginate emits one array PER PAGE. Unflattened, jq answers once per page:
 # newest_reply would print two timestamps and persona_comment two objects, so
 # the bot would post a duplicate comment instead of patching its own.
@@ -1235,6 +1246,14 @@ lacks "the public comment still hides the problem text" "$OUT_C" 'SECRETDETAIL'
 lacks "the public comment names no local path" "$OUT_C" "$XDG_STATE_HOME"
 [[ -f $(security_report_path yoshi/alpha 1 cafe1234) ]] &&
   fail "a delivered board post must not also write a local report"
+
+# Exercise the complete body through the same curl stub, including trailing newlines.
+printf -v LARGE_REPORT '%150000s\n\n' 'end of report'
+: >"$STUB_CURL_LOG"
+rc "a large report reaches the board" 0 post_handoff yoshi/alpha 1 cafe1234 open "$LARGE_REPORT" >/dev/null
+cmp -s <(printf '%s' "$LARGE_REPORT") \
+  <(sed '/^REQUEST: /d' "$STUB_CURL_LOG" | jq -rj '.body // empty') ||
+  fail "the board receives the full report byte for byte"
 
 # CRITICAL: if the board rejects the post, the finding must still survive
 # locally and the comment must name where it actually went.

@@ -406,15 +406,14 @@ merge_reply_sources() { # merge_reply_sources <issue-comments> <thread-comments>
   issues=$(flatten_pages "$1") || return 1
   threads=$(flatten_pages "${2:-}") || return 1
   reviews=$(flatten_pages "${3:-}") || return 1
-  jq -n --argjson issues "$issues" --argjson threads "$threads" \
-        --argjson reviews "$reviews" '
-    $issues
-    + [ $threads[]
+  printf '%s\n' "$issues" "$threads" "$reviews" | jq -s '
+    .[0]
+    + [ .[1][]
         | {user, updated_at,
            body: ("on `" + (.path // "?") + ":"
                   + ((.line // .original_line // 0) | tostring) + "`: "
                   + (.body // ""))} ]
-    + [ $reviews[]
+    + [ .[2][]
         | select((.body // "") != "")
         | {user, updated_at: (.submitted_at // ""),
            body: ("review " + (.state // "COMMENTED") + ": " + .body)} ]'
@@ -548,10 +547,11 @@ post_handoff() { # post_handoff <repo> <number> <head> <verdict> <body>
   jq -n --arg slug "$slug" --arg title "$repo#$number security review" \
     '{slug: $slug, title: $title}' |
     handoff_api POST "/api/folders" || return 1
-  jq -n --arg title "$repo#$number security review @ ${head:0:8}" \
+  printf '%s' "$body" |
+    jq -Rs --arg title "$repo#$number security review @ ${head:0:8}" \
         --arg note "$REVIEW_MODEL/$REASONING_EFFORT via pr-reviewer" \
-        --arg body "$body" --arg status "$status" \
-    '{title: $title, format: "md", author_note: $note, body: $body, status: $status}' |
+        --arg status "$status" \
+      '{title: $title, format: "md", author_note: $note, body: ., status: $status}' |
     handoff_api POST "/api/folders/$slug/posts" || return 1
   printf '%s/f/%s' "$HANDOFF_URL" "$slug"
 }
