@@ -102,6 +102,9 @@ feed the reviewer writes to a shared volume: pull request names, titles and
 verdicts, never findings. It has no login, so it listens on the host only
 unless `DASHBOARD_BIND` names another address; point that at a trusted network.
 
+It follows the system's light or dark theme. The button at the top right
+switches between them, and the choice is remembered in that browser.
+
 After the security persona runs on a pull request, the reviewer hands pr-agent a
 two-commit copy of the change over a shared volume and posts what comes back as
 one more comment, marked advisory. It never gates, is refreshed only when the
