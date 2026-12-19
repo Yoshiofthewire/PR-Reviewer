@@ -220,6 +220,7 @@ function render(events, history) {
     if (!e.pr) continue;
     const p = prs.get(e.pr) || { pr: e.pr, title: "", note: "", security: "", agent: "" };
     prs.set(e.pr, p);
+    if (e.a === "guide") { p.agent = e.d; continue; }
     if (e.a === "check") p.title = e.d;
     else if (e.d.startsWith("pr-agent: ")) p.agent = e.d.slice(10);
     else if (e.d.startsWith("security: ") && !/unchanged/.test(e.d)) p.security = e.d.slice(10);

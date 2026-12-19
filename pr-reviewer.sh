@@ -729,6 +729,24 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   # `first(...)` answer once per page and the bot would post a second comment
   # instead of patching its own.
   comments=$(flatten_pages "$comments") || return 1
+  # The dashboard feed is display-only. GitHub remains the source of truth.
+  if [[ $mode == check && -n $STATUS_DIR ]]; then
+    local guide_body guide_head guide_verdict guide_state
+    guide_body=$(jq -r --arg me "$runner" '[.[] | select(.user.login == $me and ((.body // "") | startswith("<!-- pr-reviewer advisory=pr-agent ")))] | last | .body // ""' <<<"$comments") || return 1
+    guide_head=$(state_field "$guide_body" head)
+    guide_verdict="Not reviewed"
+    if [[ -n $guide_head ]]; then
+      if [[ $guide_body == *"Failed to review PR"* ]]; then guide_verdict="Failed"
+      elif [[ $guide_body == *"Recommended focus areas"* ]]; then guide_verdict="Recommended focus areas"
+      elif [[ $guide_body == *"No major issues detected"* ]]; then guide_verdict="No major issues detected"
+      else guide_verdict="Review posted"; fi
+      guide_state="$guide_verdict at ${guide_head:0:8}"
+      [[ $guide_head != "$head_sha" ]] && guide_state+=" (stale)"
+    else
+      guide_state="$guide_verdict"
+    fi
+    status_event guide "$repo#$number" "$guide_state"
+  fi
   # The two review-thread endpoints are fetched separately and merged into the
   # reply stream. A failure on either is a warning, not a fatal: losing a
   # trigger is better than losing the whole review, and the repo may simply not
