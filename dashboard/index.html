@@ -243,7 +243,7 @@ function render(events, history) {
     const [label, cls] = STATES[p.state] || [p.state, ""];
     const state = el("td");
     state.append(el("div", label, `state ${cls}`), el("div", note(p), "muted"));
-    tr.append(prLink(p.pr, p.title), state, el("td", ...cell(p.security)), el("td", ...cell(p.agent)));
+    tr.append(prLink(p.pr, p.title), state, el("td", ...cell(p.security)), el("td", p.agent || "—", p.agent ? tone(p.agent) : "muted"));
     body.append(tr);
   }
   if (!shown.length) emptyRow(body, tick && !end ? "Looking for pull requests…" : "Nothing waiting for a review.");
