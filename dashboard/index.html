@@ -309,7 +309,7 @@ showTheme();
 let skippedOpen = false, feed = null, guideStale = "", securityFeedMissing = false;
 // Security runs on Usagi (its feed is served at usagi/); this host's reviewer runs only the Guide.
 const optional = name => lines(name, "usagi").catch(() => null);
-const isGuide = e => e.a === "guide" || (e.a === "" && e.d.startsWith("pr-agent: "));
+const isGuide = e => e.a === "guide";
 const byTime = (a, b) => a.t - b.t;
 const merge = (events, history, usagiEvents, usagiHistory) => {
   const end = events.findLast(e => e.a === "end"), tick = events.find(e => e.a === "tick");
