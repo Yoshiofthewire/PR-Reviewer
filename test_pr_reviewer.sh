@@ -1302,6 +1302,17 @@ summary_fixture "$CURRENT_SUMMARY"
 export STUB_COMMENTS_FILE="$STUB/comments-current.json"
 : >"$STUB_CLAUDE_LOG"
 
+# Guide state reflects the latest bot comment and its reviewed head.
+STATUS_DIR="$STUB/guide-status"; mkdir -p "$STATUS_DIR"
+jq '. + [{"user":{"login":"yoshi"},"body":"<!-- pr-reviewer advisory=pr-agent head=old12345 -->\nRecommended focus areas"}]' "$STUB/comments-current.json" >"$STUB/comments-guide.json"
+STUB_COMMENTS_FILE="$STUB/comments-guide.json" review_pr yoshi/alpha 1 yoshi check >/dev/null 2>&1 || :
+eq "stale Guide state includes verdict and head" "Recommended focus areas at old12345 (stale)" "$(jq -r 'select(.a == "guide").d' "$STATUS_DIR/events.jsonl")"
+: >"$STATUS_DIR/events.jsonl"
+jq '. + [{"user":{"login":"yoshi"},"body":"<!-- pr-reviewer advisory=pr-agent head=abc123 -->\nNo major issues detected"}]' "$STUB/comments-current.json" >"$STUB/comments-guide.json"
+STUB_COMMENTS_FILE="$STUB/comments-guide.json" review_pr yoshi/alpha 1 yoshi check >/dev/null 2>&1 || :
+eq "current Guide state includes verdict and head" "No major issues detected at abc123" "$(jq -r 'select(.a == "guide").d' "$STATUS_DIR/events.jsonl")"
+STATUS_DIR=""
+
 VERBOSE="" rc "an up-to-date PR returns 2, not 0" 2 review_pr yoshi/alpha 1 yoshi
 eq "an up-to-date PR never invokes claude" "" "$(cat "$STUB_CLAUDE_LOG")"
 
