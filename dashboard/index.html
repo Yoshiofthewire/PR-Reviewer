@@ -213,6 +213,7 @@ function render(events, history) {
       alert.style.display = "block";
     }
   }
+  if (securityFeedMissing) { alert.textContent = "Security feed unavailable; scanner status below is from the Guide host."; alert.style.display = "block"; }
   if (guideStale && alert.style.display === "none") { alert.textContent = guideStale; alert.style.display = "block"; }
   if (tick && !end) { $("result").textContent = "…"; $("result-sub").textContent = ""; }
 
@@ -305,7 +306,7 @@ $("theme").onclick = () => {
 systemDark.addEventListener("change", showTheme);
 showTheme();
 
-let skippedOpen = false, feed = null, guideStale = "";
+let skippedOpen = false, feed = null, guideStale = "", securityFeedMissing = false;
 // Security runs on Usagi (its feed is served at usagi/); this host's reviewer runs only the Guide.
 const optional = name => lines(name, "usagi").catch(() => null);
 const isGuide = e => e.a === "guide" || (e.a === "" && e.d.startsWith("pr-agent: "));
@@ -324,6 +325,8 @@ async function refresh() {
   try {
     const [events, history, usagiEvents, usagiHistory] = await Promise.all(
       [lines("events"), lines("history"), optional("events"), optional("history")]);
+    securityFeedMissing = usagiEvents === null;
+    if (securityFeedMissing) guideStale = "";
     feed = usagiEvents ? merge(events, history, usagiEvents, usagiHistory || []) : [events, history];
     render(...feed);
   } catch (err) {
