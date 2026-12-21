@@ -20,6 +20,8 @@ fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/review-core.sh
 source "$SCRIPT_DIR/lib/review-core.sh"
+# shellcheck source=lib/review-authorization.sh
+source "$SCRIPT_DIR/lib/review-authorization.sh"
 
 MAX_PRS_PER_TICK="${MAX_PRS_PER_TICK:-5}"
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-180000}"
@@ -213,7 +215,7 @@ reap_stale_checkouts() {
   return 0
 }
 
-# refs/pull/<n>/head resolves for fork PRs too, which a branch name would not.
+# Fetch only the authorized immutable head, not a movable pull-request ref.
 # Returns 3 when the PR has moved past <head-sha>; the next tick reviews the new head.
 prepare_checkout() { # prepare_checkout <repo> <number> <dir> <head-sha>
   local repo="$1" number="$2" dir="$3" head="$4"
@@ -221,7 +223,7 @@ prepare_checkout() { # prepare_checkout <repo> <number> <dir> <head-sha>
   git -C "$dir" init -q || return 1
   git -C "$dir" remote add origin "https://github.com/$repo" || return 1
   git -C "$dir" -c protocol.version=2 fetch -q --depth=1 origin \
-    "refs/pull/$number/head" || return 1
+    "$head" || return 1
   [[ $(git -C "$dir" rev-parse FETCH_HEAD) == "$head" ]] || {
     echo "$repo#$number moved past ${head:0:8} mid-tick; reviewing it next tick" >&2
     return 3
@@ -459,6 +461,10 @@ persona_comment() { # persona_comment <comments-json> <persona> <runner-login>
 
 upsert_comment() { # upsert_comment <repo> <number> <comment-url> <body-file>
   local repo="$1" number="$2" url="$3" file="$4"
+  [[ -n ${REVIEW_AUTH_HEAD:-} ]] && review_authorized "$repo" "$number" "$REVIEW_AUTH_HEAD" || {
+    echo "Authorization or head changed before publication: $repo#$number" >&2
+    return 1
+  }
   if [[ -n ${DRY_RUN:-} ]]; then
     printf -- '--- would post to %s#%s ---\n' "$repo" "$number"
     cat "$file"
@@ -603,6 +609,8 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       commit-tree "$head^{tree}" -p "$mb" -m "PR #$number") &&
     git -C "$job/repo" branch base "$mb" &&
     git -C "$job/repo" checkout -q -B pr "$commit" &&
+    review_authorized "$repo" "$number" "$head" &&
+    printf '%s\n' "$head" >"$job/head-sha" &&
     touch "$job/ready"; then
     until [[ -e $job/done || $waited -ge $PR_AGENT_TIMEOUT ]]; do
       sleep 5
@@ -738,9 +746,17 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   # Read once. The fingerprint, checkout, and diff all derive from these SHAs,
   # so a push mid-tick cannot pair one revision's review with another's head.
   meta=$(gh pr view --repo "$repo" "$number" --json headRefOid,updatedAt,baseRefOid \
-    --jq '[.headRefOid, .updatedAt, .baseRefOid] | join("|")') || return 1
+    --jq '[.headRefOid, .updatedAt, .baseRefOid] | join("|")') || {
+    log_pr approval "$repo#$number" "Head unavailable"
+    return 3
+  }
   # "|", not a tab: read merges runs of whitespace separators, shifting fields.
   IFS='|' read -r head_sha updated base_sha <<<"$meta"
+  local REVIEW_AUTH_HEAD="$head_sha"
+  if ! review_authorized "$repo" "$number" "$head_sha"; then
+    log_pr approval "$repo#$number" "Head $head_sha"
+    return 3
+  fi
   repo_json=$(gh repo view "$repo" --json isPrivate) || return 1
   IS_PUBLIC=$(visibility_flag "$repo_json")
   comments=$(gh api --paginate "repos/$repo/issues/$number/comments") || return 1
@@ -919,6 +935,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
         fi
         cat "${parts[$k]}"
       } >"$WORK_DIR/prompt.$tag"
+      review_authorized "$repo" "$number" "$head_sha" || { passed=""; break; }
       run_persona "$persona" "$dir" "$WORK_DIR/prompt.$tag" >"$WORK_DIR/output.$tag" || { passed=""; break; }
       out=$(cat "$WORK_DIR/output.$tag")
       [[ -n $out ]] || { passed=""; break; }
@@ -934,6 +951,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     # Source left unreviewed means the change was not fully seen.
     [[ -n $incomplete ]] && verdict=open
     log_pr '' "$repo#$number" "$persona: $verdict after $((SECONDS - t0))s"
+    review_authorized "$repo" "$number" "$head_sha" || { rc=1; continue; }
     if [[ $persona == security && $IS_PUBLIC == 1 ]]; then
       report_ref=$(deliver_full_finding "$repo" "$number" "$head_sha" "$verdict" "$stripped") ||
         rc=1

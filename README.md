@@ -71,6 +71,19 @@ Run one on demand with `systemctl --user start pr-reviewer.service`, or review
 every PR that needs it in one go, ignoring `MAX_PRS_PER_TICK`, with
 `./pr-reviewer.sh --all`. Read the logs with `journalctl --user -u pr-reviewer.service`.
 
+## Review authorization
+
+Only trusted authors on a branch in the target repository are reviewed without
+a head-specific approval. `TRUSTED_REVIEW_AUTHORS` is a comma-separated list
+that defaults to `Yoshiofthewire,ky-bot-omatic`. Bot controls remain separate. Other authors and fork PRs wait for approval. The
+reviewer account reads a local JSON object from
+`~/.config/pr-reviewer/approved-heads.json`, or from `REVIEW_APPROVAL_FILE`.
+Keys are lower-case `owner/repo#number`, and values are the full 40-character
+head SHA. A new head needs a new approval. The file must be owned by the
+reviewer account, mode 600 or 400, and its parent directory must not be writable
+by other users. In Docker the configured path is `/state/approved-heads.json`.
+An owner or coordinator with host access must create the file outside the PR.
+
 ## Docker
 
 `compose.yaml` runs every reviewer on one host with no CLI logins: both model

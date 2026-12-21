@@ -243,6 +243,10 @@ PATH="$STUB/bin:$PATH"
 
 # shellcheck source=pr-reviewer.sh
 source ./pr-reviewer.sh
+# Legacy unit tests exercise review mechanics with short synthetic heads.
+# Authorization itself is exercised with real 40-character heads separately.
+review_authorized() { return 0; }
+REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 eq "Codex is the default backend" codex "$REVIEW_BACKEND"
 eq "6.1 Sol is the default model" gpt-6.1-sol "$CODEX_MODEL"
 parse_args --backend claude
@@ -320,6 +324,8 @@ eq "SCAN_ALL resets without --all" "" "$SCAN_ALL"
 rc "an empty queue is a clean tick" 0 review_queue yoshi ""
 unset -f review_pr
 source ./pr-reviewer.sh
+review_authorized() { return 0; }
+REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 STUB_ORGS_FAIL=1 rc "discover_prs fails when org lookup fails" 1 discover_prs
 
@@ -1521,6 +1527,18 @@ eq "same-head skip makes no requests" "" "$(cat "$STUB_GH_LOG")"
 STUB_SKIP_REVIEW=1 STUB_SKIP_RC=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi 2>/dev/null
 eq "an unsuccessful skip-looking run is an error" 1 $?
 case "$(cat "$STUB_GH_LOG")" in *--method*) fail "an error must not post a skip" ;; esac
+
+# A moved head blocks both publication and the Guide job hand-off.
+review_authorized() { return 1; }
+: >"$STUB_GH_LOG"
+STUB_NO_WORKER=1 PR_AGENT_TIMEOUT=0 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi 2>/dev/null
+eq "moved head aborts Guide before ready" 1 $?
+case "$(cat "$STUB_GH_LOG")" in *--method*) fail "moved head must not post" ;; esac
+: >"$STUB_GH_LOG"
+upsert_comment yoshi/alpha 7 "" "$STUB/body" >/dev/null 2>&1
+eq "moved head aborts publication" 1 $?
+case "$(cat "$STUB_GH_LOG")" in *--method*) fail "moved head must not publish" ;; esac
+review_authorized() { return 0; }
 
 # --- pr-agent worker: answers ready jobs once ---
 cat >"$STUB/bin/python" <<'STUBEOF'
