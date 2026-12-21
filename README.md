@@ -71,6 +71,22 @@ Run one on demand with `systemctl --user start pr-reviewer.service`, or review
 every PR that needs it in one go, ignoring `MAX_PRS_PER_TICK`, with
 `./pr-reviewer.sh --all`. Read the logs with `journalctl --user -u pr-reviewer.service`.
 
+## Review carry-forward
+
+A verdict can carry forward only when its model and keyed review-configuration
+fingerprint match and the new head is authorized. Set `REVIEW_CARRY_KEY_FILE`
+to an operator-managed, randomly generated key of at least 32 bytes. Keep that
+file owned by the reviewer account with no group or other access, under the
+directory masked from both model CLIs by `HIDE_FROM_MODELS`. That directory
+and its subdirectories must not be writable by other users. Node.js is used
+locally to compute the fingerprint. The key is never placed in a PR comment.
+
+If the key, masking configuration, or Node.js is unavailable, carry-forward is
+disabled and the reviewer performs a fresh review. Losing or replacing the key
+likewise forces fresh reviews. Treat changes to external review settings as a
+configuration change and update `REVIEW_CONFIG_VERSION` when those settings
+are not represented by the script or environment.
+
 ## Docker
 
 `compose.yaml` runs every reviewer on one host with no CLI logins: both model

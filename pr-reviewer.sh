@@ -585,6 +585,70 @@ deliver_full_finding() { # deliver_full_finding <repo> <number> <head> <verdict>
   return 1
 }
 
+# Fingerprint the review logic and security-relevant settings. Missing inputs
+# disable carry-forward; model output remains a normal fresh review.
+review_config_fingerprint() { # persona
+  local persona="$1"
+  [[ -r $SECURITY_SKILL_FILE && -r $SCRIPT_DIR/pr-reviewer.sh && -r $SCRIPT_DIR/lib/review-core.sh ]] || return 1
+  # The model jail masks this directory for both backends. A missing key,
+  # unavailable Node, or unprotected key must force a fresh review.
+  [[ -n ${REVIEW_CARRY_KEY_FILE:-} && -n ${HIDE_FROM_MODELS:-} ]] || return 1
+  declare -p model_jail >/dev/null 2>&1 || return 1
+  [[ ${model_jail[0]:-} == bwrap && ${model_jail[4]:-} == --tmpfs && ${model_jail[5]:-} == "$HIDE_FROM_MODELS" ]] || return 1
+  command -v node >/dev/null || return 1
+  {
+    printf '%s\0' "$persona" "$REVIEW_BACKEND" "$CODEX_MODEL" "$CLAUDE_MODEL" "$REASONING_EFFORT" \
+      "$MAX_DIFF_BYTES" "$MAX_REVIEW_PASSES" "$GENERATED_PATHS" "${IS_PUBLIC:-}" \
+      "${NO_CLAUDE_FALLBACK:-}" "${CODEX_DENY_READ:-}" "$HIDE_FROM_MODELS" \
+      "${CODEX_BASE_URL:-}" "${ANTHROPIC_BASE_URL:-}" "${REVIEW_CONFIG_VERSION:-1}"
+    cat "$SECURITY_SKILL_FILE" "$SCRIPT_DIR/pr-reviewer.sh" "$SCRIPT_DIR/lib/review-core.sh" || return 1
+  } | node -e '
+    const fs = require("fs"), path = require("path"), crypto = require("crypto");
+    try {
+      const keyPath = process.argv[1], rootPath = process.argv[2];
+      const rootInfo = fs.lstatSync(rootPath), keyInfo = fs.lstatSync(keyPath);
+      const uid = process.getuid();
+      const safeDirectory = info => info.isDirectory() && !info.isSymbolicLink() &&
+        (info.uid === uid || info.uid === 0) && (info.mode & 0o022) === 0;
+      if (!safeDirectory(rootInfo) || !keyInfo.isFile() || keyInfo.isSymbolicLink() ||
+          keyInfo.uid !== uid || keyInfo.nlink !== 1 || (keyInfo.mode & 0o077) !== 0) process.exit(1);
+      const root = fs.realpathSync(rootPath), realKey = fs.realpathSync(keyPath);
+      const relative = path.relative(root, realKey);
+      if (!relative || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) process.exit(1);
+      let current = root;
+      for (const part of relative.split(path.sep).slice(0, -1)) {
+        current = path.join(current, part);
+        if (!safeDirectory(fs.lstatSync(current))) process.exit(1);
+      }
+      const key = fs.readFileSync(keyPath);
+      if (key.length < 32 || key.length > 4096) process.exit(1);
+      const hmac = crypto.createHmac("sha256", key);
+      process.stdin.on("data", chunk => hmac.update(chunk));
+      process.stdin.on("error", () => process.exit(1));
+      process.stdin.on("end", () => process.stdout.write(hmac.digest("hex")));
+    } catch (_) { process.exit(1); }
+  ' "$REVIEW_CARRY_KEY_FILE" "$HIDE_FROM_MODELS"
+}
+
+# Until the authorization feature is installed, allow carry only for a verified
+# trusted author on a same-repository branch. All others receive a fresh review.
+carry_authorized() { # repo number head
+  if declare -F review_authorized >/dev/null; then
+    review_authorized "$1" "$2" "$3"
+    return $?
+  fi
+  local data
+  data=$(gh api "repos/$1/pulls/$2") || return 1
+  jq -e --arg repo "${1,,}" --arg sha "$3" '
+    .head.sha == $sha and
+    ((.base.repo.full_name // "" | ascii_downcase) == $repo) and
+    ((.head.repo.full_name // "" | ascii_downcase) == $repo) and
+    (.user.type == "User") and
+    ((.user.login // "" | ascii_downcase) == "yoshiofthewire" or
+     (.user.login // "" | ascii_downcase) == "ky-bot-omatic")
+  ' <<<"$data" >/dev/null
+}
+
 # pr-agent gives a second, general opinion that never gates. It runs in its own
 # container with no GitHub token: it is handed a two-commit repository (merge
 # base, then the pull request's tree) and hands back review.md.
@@ -732,7 +796,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   local t0 meta updated age fp base_sha advisory=""
   # Fixed once: background reviews share $$, and $BASHPID changes inside $(...).
   local tag=$BASHPID
-  local -A VERDICTS=() ST_HEAD=() ST_SEEN=() ST_FP=() BODY=() URL=()
+  local -A VERDICTS=() ST_HEAD=() ST_SEEN=() ST_FP=() ST_MODEL=() ST_CONFIG=() BODY=() URL=()
   local pending=() kept=()
 
   # Read once. The fingerprint, checkout, and diff all derive from these SHAs,
@@ -775,6 +839,8 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     ST_HEAD[$persona]=$(state_field "$body_text" head)
     ST_SEEN[$persona]=$(state_field "$body_text" seen)
     ST_FP[$persona]=$(state_field "$body_text" files)
+    ST_MODEL[$persona]=$(state_field "$body_text" model)
+    ST_CONFIG[$persona]=$(state_field "$body_text" config)
     VERDICTS[$persona]=$(state_field "$body_text" verdict)
     needs_review "${ST_HEAD[$persona]}" "${ST_SEEN[$persona]}" "$head_sha" "$newest" &&
       pending+=("$persona")
@@ -806,14 +872,21 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   # A new head with the same changed files (a clean merge from the base or a
   # stacked parent) carries the existing review forward instead of repeating it.
   fp=$(change_fingerprint "$repo" "$base_sha" "$head_sha") || return 1
+  local expected_model current_config
+  expected_model="$CODEX_MODEL"
+  [[ $REVIEW_BACKEND == claude ]] && expected_model="$CLAUDE_MODEL"
   for persona in "${pending[@]}"; do
+    current_config=$(review_config_fingerprint "$persona") || current_config=""
     if needs_review "${ST_HEAD[$persona]}" "${ST_SEEN[$persona]}" "$head_sha" "$newest" \
-      "${ST_FP[$persona]}" "$fp"; then
+      "${ST_FP[$persona]}" "$fp" ||
+      [[ -z $current_config || ${ST_MODEL[$persona]} != "$expected_model" || ${ST_CONFIG[$persona]} != "$current_config" ]] ||
+      ! carry_authorized "$repo" "$number" "$head_sha"; then
       kept+=("$persona")
       continue
     fi
-    body="$(state_emit "$persona" "$head_sha" "${ST_SEEN[$persona]}" "${VERDICTS[$persona]}" "$fp")"
-    body+=$'\n'"${BODY[$persona]#*$'\n'}"
+    body="$(state_emit "$persona" "$head_sha" "${ST_SEEN[$persona]}" "${VERDICTS[$persona]}" "$fp" "$expected_model" "$current_config")"
+    body+=$'\n'"Carried forward from ${ST_HEAD[$persona]}, reviewed by $expected_model."$'\n'
+    body+="${BODY[$persona]#*$'\n'}"
     out=$(mktemp) || return 1
     printf '%s\n' "$body" >"$out"
     if upsert_comment "$repo" "$number" "${URL[$persona]}" "$out"; then
@@ -904,6 +977,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     log_pr '' "$repo#$number" \
       "$persona: running ${PERSONA_SKILL[$persona]} ($REVIEW_BACKEND/$REASONING_EFFORT, ${#parts[@]} pass(es))…"
     verdict=cleared stripped="" passed=1
+    local pass_model="" mixed_models=""
     for ((k = 0; k < ${#parts[@]}; k++)); do
       {
         build_persona_task "$persona" "$prior" \
@@ -920,6 +994,8 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
         cat "${parts[$k]}"
       } >"$WORK_DIR/prompt.$tag"
       run_persona "$persona" "$dir" "$WORK_DIR/prompt.$tag" >"$WORK_DIR/output.$tag" || { passed=""; break; }
+      [[ -z $pass_model ]] && pass_model="$REVIEW_MODEL"
+      [[ $pass_model == "$REVIEW_MODEL" ]] || mixed_models=1
       out=$(cat "$WORK_DIR/output.$tag")
       [[ -n $out ]] || { passed=""; break; }
       [[ $(parse_verdict "$out") == cleared ]] || verdict=open
@@ -941,8 +1017,10 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     else
       body=$(redact_findings "$persona" "$IS_PUBLIC" "$stripped")
     fi
+    [[ -n $mixed_models ]] && REVIEW_MODEL="multiple-models"
+    current_config=$(review_config_fingerprint "$persona") || current_config=""
     render_comment "$persona" "$REVIEW_MODEL" "$head_sha" "${newest:-$NO_REPLIES}" "$verdict" \
-      "$body$truncated" "$fp" >"$WORK_DIR/body.$tag"
+      "$body$truncated" "$fp" "$current_config" >"$WORK_DIR/body.$tag"
     if upsert_comment "$repo" "$number" "$url" "$WORK_DIR/body.$tag"; then
       VERDICTS[$persona]=$verdict
       ST_HEAD[$persona]=$head_sha

@@ -13,9 +13,9 @@ repo_allowed() { # repo_allowed <repo>
   return 1
 }
 
-state_emit() { # state_emit <persona> <head> <seen> <verdict> [change-fingerprint]
-  printf '<!-- pr-reviewer persona=%s head=%s seen=%s verdict=%s%s -->' "$1" "$2" "$3" "$4" \
-    "${5:+ files=$5}"
+state_emit() { # state_emit <persona> <head> <seen> <verdict> [fingerprint] [model] [config]
+  printf '<!-- pr-reviewer persona=%s head=%s seen=%s verdict=%s%s%s%s -->' "$1" "$2" "$3" "$4" \
+    "${5:+ files=$5}" "${6:+ model=$6}" "${7:+ config=$7}"
 }
 
 state_field() { # state_field <comment-body> <field>
@@ -56,11 +56,11 @@ signature() { # signature <model> <skill>
 }
 
 render_comment() { # render_comment <persona> <model> <head> <seen> <verdict> <body> [change-fingerprint]
-  local persona="$1" model="$2" head="$3" seen="$4" verdict="$5" body="$6" fp="${7:-}" status
+  local persona="$1" model="$2" head="$3" seen="$4" verdict="$5" body="$6" fp="${7:-}" config="${8:-}" status
   status="changes required"
   [[ $verdict == cleared ]] && status="cleared"
   printf '%s\n## %s - %s\n\n%s\n\n---\n%s\n' \
-    "$(state_emit "$persona" "$head" "$seen" "$verdict" "$fp")" \
+    "$(state_emit "$persona" "$head" "$seen" "$verdict" "$fp" "$model" "$config")" \
     "${PERSONA_TITLE[$persona]}" "$status" "$body" \
     "$(signature "$model" "${PERSONA_SKILL[$persona]}")"
 }
