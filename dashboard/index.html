@@ -136,11 +136,12 @@ const lines = async name => {
 const tone = text => /cleared|current/.test(text) ? "good" : /fail|blocked|open/i.test(text) ? "bad" : "";
 const STATES = {
   check: ["Queued", "muted"], current: ["Up to date", "good"], wait: ["Settling", "warn"],
+  approval: ["Waiting for approval", "warn"],
   skip: ["Skipped", "muted"], defer: ["Deferred", "warn"], done: ["Reviewed", "good"],
   carry: ["Up to date", "good"], FAILED: ["Failed", "bad"], "": ["Reviewing now", "info"],
 };
 // Open table: what needs attention first, settled work last.
-const ORDER = ["", "FAILED", "wait", "check", "defer", "done", "current", "carry"];
+const ORDER = ["", "FAILED", "approval", "wait", "check", "defer", "done", "current", "carry"];
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 // A reviewer's log phrase as a table cell: [text, tone].

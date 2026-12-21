@@ -243,6 +243,10 @@ PATH="$STUB/bin:$PATH"
 
 # shellcheck source=pr-reviewer.sh
 source ./pr-reviewer.sh
+# Legacy unit tests exercise review mechanics with short synthetic heads.
+# Authorization itself is exercised with real 40-character heads separately.
+review_authorized() { return 0; }
+export REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 eq "Codex is the default backend" codex "$REVIEW_BACKEND"
 eq "6.1 Sol is the default model" gpt-6.1-sol "$CODEX_MODEL"
 parse_args --backend claude
@@ -320,6 +324,8 @@ eq "SCAN_ALL resets without --all" "" "$SCAN_ALL"
 rc "an empty queue is a clean tick" 0 review_queue yoshi ""
 unset -f review_pr
 source ./pr-reviewer.sh
+review_authorized() { return 0; }
+export REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 STUB_ORGS_FAIL=1 rc "discover_prs fails when org lookup fails" 1 discover_prs
 
@@ -980,6 +986,8 @@ OUT_A=$(review_pr yoshi/alpha 1 yoshi)
 
 contains "review_pr renders security's state block with the head sha" "$OUT_A" \
   'persona=security head=abc123'
+contains "security heading names reviewed head" "$OUT_A" '## Security review - changes required @ abc123'
+contains "summary heading names reviewed head" "$OUT_A" '## Autonomous review - 0/1 personas cleared @ abc123'
 contains "security comment is signed" "$OUT_A" "$(signature "$CLAUDE_MODEL" security-audit)"
 eq "first review renders one persona comment and one summary" 2 "$(grep -c '^<!-- pr-reviewer persona=' <<<"$OUT_A")"
 
@@ -1037,7 +1045,8 @@ lacks "a failed re-review makes no GitHub write" "$(cat "$STUB_GH_LOG")" '--meth
 cp "$STUB/claude.ok" "$STUB/bin/claude"
 
 : >"$STUB_GH_LOG"
-DRY_RUN="" STUB_POST_FAIL=1 rc "a failed persona write propagates" 1 review_pr yoshi/alpha 1 yoshi 2>/dev/null
+DRY_RUN="" STUB_POST_FAIL=1 rc "a failed persona write propagates" 1 review_pr yoshi/alpha 1 yoshi 2>"$STUB/failed-post.err"
+lacks "failed post never logs cleared" "$(cat "$STUB/failed-post.err")" 'security: cleared after'
 eq "a failed persona write prevents the summary write" 1 "$(grep -c '^api --method' "$STUB_GH_LOG")"
 
 # --- Settle window, carried-forward reviews, and check mode ---
@@ -1522,6 +1531,18 @@ STUB_SKIP_REVIEW=1 STUB_SKIP_RC=1 advise_pr_agent yoshi/alpha 7 head888 base123 
 eq "an unsuccessful skip-looking run is an error" 1 $?
 case "$(cat "$STUB_GH_LOG")" in *--method*) fail "an error must not post a skip" ;; esac
 
+# A moved head blocks both publication and the Guide job hand-off.
+review_authorized() { return 1; }
+: >"$STUB_GH_LOG"
+STUB_NO_WORKER=1 PR_AGENT_TIMEOUT=0 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi 2>/dev/null
+eq "moved head aborts Guide before ready" 1 $?
+case "$(cat "$STUB_GH_LOG")" in *--method*) fail "moved head must not post" ;; esac
+: >"$STUB_GH_LOG"
+upsert_comment yoshi/alpha 7 "" "$STUB/body" >/dev/null 2>&1
+eq "moved head aborts publication" 1 $?
+case "$(cat "$STUB_GH_LOG")" in *--method*) fail "moved head must not publish" ;; esac
+review_authorized() { return 0; }
+
 # --- pr-agent worker: answers ready jobs once ---
 cat >"$STUB/bin/python" <<'STUBEOF'
 #!/usr/bin/env bash
@@ -1543,6 +1564,8 @@ STATUS_DIR="$STUB/status"; mkdir -p "$STATUS_DIR"
 start_status_feed
 eq "a scan opens the feed with its timings" "120 $SETTLE_SECONDS" "$(jq -r 'select(.a == "tick").d' "$STATUS_DIR/events.jsonl")"
 log_pr check 'yoshi/alpha#7' 'a "quoted" <b>title</b>' 2>/dev/null
+STATUS_DIR='' log_pr check $'yoshi/alpha#7\e' $'bad\e[31m\001title' 2>"$STUB/control.log"
+if LC_ALL=C grep -q '[[:cntrl:]]' <(tr -d '\n' <"$STUB/control.log"); then fail 'terminal control characters must not reach logs'; fi
 log_pr '' 'yoshi/alpha#7' 'security: running security-audit (codex/high)…' 2>/dev/null
 log_pr '' 'yoshi/alpha#7' 'security: cleared after 30s' 2>/dev/null
 log_pr 'done' 'yoshi/alpha#7' '1/1 personas cleared' 2>/dev/null
