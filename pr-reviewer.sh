@@ -585,6 +585,77 @@ deliver_full_finding() { # deliver_full_finding <repo> <number> <head> <verdict>
   return 1
 }
 
+# Keep this allowlist aligned with IGNORE__GLOB in compose.yaml.
+guide_generated_path() {
+  case "$1" in
+    vendor/*|*/vendor/*|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|yarn.lock|*/yarn.lock|pnpm-lock.yaml|*/pnpm-lock.yaml|dist/*|*/dist/*|*.min.js|*.min.css|*.map) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+guide_generated_count() { # <repo> <output-file>
+  local repo="$1" file="$2" path count=0
+  git -C "$repo" diff --name-only --no-renames -z base HEAD >"$file" || return 1
+  while IFS= read -r -d '' path; do
+    if guide_generated_path "$path"; then count=$((count + 1)); fi
+  done <"$file"
+  printf '%s' "$count"
+}
+
+# Count a diff only when every changed file is binary or explicitly generated.
+# NUL-delimited numstat plus --no-renames avoids guessing from human-readable paths.
+guide_excluded_count() { # <repo> <output-file>
+  local repo="$1" file="$2" row add del path count=0
+  git -C "$repo" diff --numstat --no-renames -z base HEAD >"$file" || return 1
+  while IFS= read -r -d '' row; do
+    [[ $row == *$'\t'* ]] || return 1
+    add=${row%%$'\t'*}; row=${row#*$'\t'}
+    [[ $row == *$'\t'* ]] || return 1
+    del=${row%%$'\t'*}; path=${row#*$'\t'}
+    [[ -n $path ]] || return 1
+    if [[ $add == '-' && $del == '-' ]]; then
+      :
+    elif [[ $add =~ ^[0-9]+$ && $del =~ ^[0-9]+$ ]]; then
+      guide_generated_path "$path" || return 1
+    else
+      return 1
+    fi
+    count=$((count + 1))
+  done <"$file"
+  [[ $count -gt 0 ]] || return 1
+  printf '%s' "$count"
+}
+
+# Operational retry scheduling only; GitHub remains the review-state source.
+guide_backoff_file() { # repo number head
+  local key root
+  key=$(printf '%s\0%s\0%s' "$1" "$2" "$3" | git hash-object --stdin) || return 1
+  [[ $key =~ ^[0-9a-f]{40}$ ]] || return 1
+  root="${XDG_STATE_HOME:-$HOME/.local/state}/pr-reviewer-guide-backoff"
+  (umask 077; mkdir -p "$root") || return 1
+  [[ -d $root && ! -L $root ]] && chmod 700 "$root" || return 1
+  printf '%s/%s' "$root" "$key"
+}
+
+guide_in_backoff() { # state-file
+  local file="$1" count=0 last=0 now threshold="${GUIDE_FAILURE_THRESHOLD:-2}" delay="${GUIDE_BACKOFF_SECONDS:-3600}"
+  [[ $threshold =~ ^[1-9][0-9]*$ && $delay =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ -f $file && ! -L $file ]] || return 1
+  read -r count last <"$file" || return 1
+  [[ $count =~ ^[0-9]{1,6}$ && $last =~ ^[0-9]{1,12}$ ]] || return 1
+  now=$(date +%s) || return 1
+  (( count >= threshold && now >= last && now - last < delay ))
+}
+
+guide_record_failure() { # state-file
+  local file="$1" count=0 last=0 now tmp
+  [[ -f $file && ! -L $file ]] && read -r count last <"$file"
+  [[ $count =~ ^[0-9]{1,6}$ ]] || count=0
+  now=$(date +%s) || return 1
+  tmp=$(mktemp "${file}.XXXXXX") || return 1
+  printf '%s %s\n' "$((count + 1))" "$now" >"$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
 # pr-agent gives a second, general opinion that never gates. It runs in its own
 # container with no GitHub token: it is handed a two-commit repository (merge
 # base, then the pull request's tree) and hands back review.md.
@@ -594,6 +665,14 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
     (.body | startswith("<!-- pr-reviewer advisory=pr-agent ")))) // empty' <<<"$5")
   # A reply re-runs the security persona; the advisory only follows new code.
   [[ $(state_field "$(jq -r '.body // ""' <<<"${pc:-null}")" head) == "$head" ]] && return 0
+  local backoff_file
+  backoff_file=$(guide_backoff_file "$repo" "$number" "$head") || {
+    echo "ERROR: cannot access Guide retry state" >&2
+    return 1
+  }
+  if guide_in_backoff "$backoff_file"; then
+    return 4
+  fi
   url=$(jq -r '.url // empty' <<<"${pc:-null}")
   mb=$(gh api "repos/$repo/compare/$base...$head" --jq .merge_base_commit.sha) || return 1
   job=$(mktemp -d "$PR_AGENT_JOBS/job.XXXXXX") || return 1
@@ -609,12 +688,49 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       waited=$((waited + 5))
     done
     if [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 && -s $job/review.md ]] && ! grep -q "Failed to review PR" "$job/review.md"; then
-      {
-        printf '<!-- pr-reviewer advisory=pr-agent head=%s -->\n' "$head"
-        cat "$job/review.md"
-        printf '\n\n---\nAdvisory only: this comment never gates the pull request.\n%s\n' \
-          "$(signature "$PR_AGENT_MODEL" pr-agent)"
-      } >"$job/body"
+      if grep -Fq '**Review coverage:**' "$job/review.md" ||
+        grep -Eq '[0-9]+ chunk\(s\) failed and are not covered' "$job/review.md" ||
+        { [[ -f $job/log ]] && grep -Fq 'pruning diff.' "$job/log"; }; then
+        # Do not carry PR-controlled model text into a partial status comment.
+        # The coverage footer may truncate its list and add an "and N more" line.
+        local partial_count
+        partial_count=$(awk '
+          /\*\*Review coverage:\*\*/ { section=1; next }
+          section && /^- / { count++; next }
+          section && /^\.\.\. and [0-9]+ more/ { count += $3; next }
+          section && /^$/ { section=0 }
+          END { print count+0 }
+        ' "$job/review.md")
+        {
+          printf '<!-- pr-reviewer advisory=pr-agent head=%s result=partial -->\n' "$head"
+          printf '## Guide review incomplete\n\n'
+          if [[ $partial_count -gt 0 ]]; then
+            printf 'The review reported incomplete coverage for %s file(s). ' "$partial_count"
+          else
+            printf 'The review was pruned or had failed chunks; the number of affected files is unavailable. '
+          fi
+          printf 'This is not a clearance and does not satisfy a review gate.\n'
+          printf '\n---\n%s\n' "$(signature "$PR_AGENT_MODEL" pr-agent)"
+        } >"$job/body"
+      else
+        {
+          printf '<!-- pr-reviewer advisory=pr-agent head=%s -->\n' "$head"
+          cat "$job/review.md"
+          printf '\n\n---\nAdvisory only: this comment never gates the pull request.\n%s\n' \
+            "$(signature "$PR_AGENT_MODEL" pr-agent)"
+        } >"$job/body"
+      fi
+      # Report the configured exclusions without inserting PR-controlled names.
+      local generated_count
+      generated_count=$(guide_generated_count "$job/repo" "$job/generated-names") || {
+        echo "ERROR: cannot enumerate Guide exclusions" >&2
+        rm -rf "$job"
+        guide_record_failure "$backoff_file" || true
+        return 1
+      }
+      if [[ $generated_count -gt 0 ]]; then
+        printf '\nExcluded by design: %s generated or lockfile change(s).\n' "$generated_count" >>"$job/body"
+      fi
       upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
     elif [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 ]] &&
       [[ -f $job/log ]] &&
@@ -624,9 +740,9 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       # Do not include PR-controlled names in the comment. A filename could
       # otherwise contain a phrase interpreted by an external review gate.
       local excluded excluded_count
-      excluded=$(git -C "$job/repo" diff --name-only -z base HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))') || excluded=""
-      if [[ -n $excluded && $excluded != '[]' ]]; then
-        excluded_count=$(jq 'length' <<<"$excluded") || return 1
+      excluded_count=$(guide_excluded_count "$job/repo" "$job/numstat") || excluded_count=""
+      if [[ -n $excluded_count ]]; then
+        excluded=$(git -C "$job/repo" diff --name-only -z --no-renames base HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))') || excluded="[]"
         printf 'pr-agent: excluded files for %s#%s: %s\n' "$repo" "$number" "$(jq -c . <<<"$excluded")" >&2
         {
           printf '<!-- pr-reviewer advisory=pr-agent head=%s result=skipped -->\n' "$head"
@@ -642,6 +758,11 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
     fi
   fi
   rm -rf "$job"
+  if [[ -n $backoff_file ]]; then
+    if [[ $rc == 0 ]]; then rm -f "$backoff_file"
+    else guide_record_failure "$backoff_file" || echo "WARNING: could not record Guide retry delay" >&2
+    fi
+  fi
   return "$rc"
 }
 
@@ -888,7 +1009,12 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       if advise_pr_agent "$repo" "$number" "$head_sha" "$base_sha" "$comments" "$runner"; then
         log_pr '' "$repo#$number" "pr-agent: advisory current after $((SECONDS - t0))s"
       else
-        log_pr '' "$repo#$number" 'pr-agent: advisory failed (not a gate)'
+        advisory_rc=$?
+        if [[ $advisory_rc == 4 ]]; then
+          log_pr '' "$repo#$number" 'pr-agent: retry delayed after repeated failures'
+        else
+          log_pr '' "$repo#$number" 'pr-agent: advisory failed (not a gate)'
+        fi
       fi
     ) &
     advisory=$!

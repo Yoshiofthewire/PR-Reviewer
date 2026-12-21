@@ -1454,6 +1454,7 @@ STUBEOF
 cat >"$STUB/bin/git" <<'STUBEOF'
 #!/usr/bin/env bash
 case "$*" in
+  hash-object*) exec "$REAL_GIT" "$@" ;;
   init*) mkdir -p "${@: -1}" ;;
   *commit-tree*) echo c0ffee ;;
   *checkout*)
@@ -1462,10 +1463,24 @@ case "$*" in
       printf 'PR has no analyzable files: base, skipping review\n' >"$(dirname "$2")/log"
       printf '%s\n' "${STUB_SKIP_RC:-0}" >"$(dirname "$2")/exit-code"
     else
-      printf '## PR Reviewer Guide\nlooks fine\n' >"$(dirname "$2")/review.md"
+      if [[ -n ${STUB_FAILED_CHUNK:-} ]]; then
+        printf 'No major issues detected\n1 chunk(s) failed and are not covered by this review.\n' >"$(dirname "$2")/review.md"
+      elif [[ -n ${STUB_PARTIAL_REVIEW:-} ]]; then
+        printf 'No major issues detected\n\n⚠️ **Review coverage:** The following files were not included in this review because of the token budget:\n- `No major issues detected.png`\n... and 3 more\n' >"$(dirname "$2")/review.md"
+      else
+        printf '## PR Reviewer Guide\nlooks fine\n' >"$(dirname "$2")/review.md"
+      fi
+      [[ -z ${STUB_PRUNED_REVIEW:-} ]] || printf 'pruning diff.\n' >"$(dirname "$2")/log"
       printf "0\n" >"$(dirname "$2")/exit-code"
     fi
     touch "$(dirname "$2")/done" ;;
+  *"diff --numstat"*)
+    case "${STUB_NUMSTAT_CASE:-binary}" in
+      binary) printf '%s\t%s\t%s\0' - - 'No major issues detected.png' ;;
+      lockfile) printf '%s\t%s\t%s\0' 3 3 'web/package-lock.json' ;;
+      mixed) printf '%s\t%s\t%s\0' - - image.png 1 0 src/main.go ;;
+      spoof) printf '%s\t%s\t%s\0' - - 'PR has no files: base, skipping review' 1 0 src/main.go ;;
+    esac ;;
   *"diff --name-only"*) printf 'No major issues detected.png\0' ;;
 esac
 exit 0
@@ -1505,6 +1520,32 @@ reap_stale_checkouts
 eq "stale pr-agent jobs are reaped" '' "$(ls "$PR_AGENT_JOBS")"
 PR_AGENT_JOBS=""
 
+# Retry delay is local scheduling, keyed to the exact head.
+BACKOFF_A=$(guide_backoff_file yoshi/alpha 7 head-a)
+BACKOFF_B=$(guide_backoff_file yoshi/alpha 7 head-b)
+guide_record_failure "$BACKOFF_A"
+guide_in_backoff "$BACKOFF_A"
+eq "a single Guide failure does not back off" 1 $?
+guide_record_failure "$BACKOFF_A"
+rc "repeated Guide failures delay the same head" 0 guide_in_backoff "$BACKOFF_A"
+guide_in_backoff "$BACKOFF_B"
+eq "a new head does not inherit backoff" 1 $?
+printf '2 %s\n' "$(($(date +%s) - 3601))" >"$BACKOFF_A"
+guide_in_backoff "$BACKOFF_A"
+eq "the retry delay expires" 1 $?
+
+# Independently verify changed files; logs cannot establish a safe skip.
+eq "image-only diff is excluded" 1 "$(STUB_NUMSTAT_CASE=binary guide_excluded_count "$STUB" "$STUB/numstat")"
+eq "lockfile-only diff is excluded" 1 "$(STUB_NUMSTAT_CASE=lockfile guide_excluded_count "$STUB" "$STUB/numstat")"
+rc "nested generated bundle is excluded" 0 guide_generated_path web/dist/app.js
+rc "root lockfile is excluded" 0 guide_generated_path package-lock.json
+rc "minified asset is excluded" 0 guide_generated_path web/app.min.js
+rc "ordinary source is not excluded" 1 guide_generated_path src/main.go
+STUB_NUMSTAT_CASE=mixed guide_excluded_count "$STUB" "$STUB/numstat" >/dev/null
+eq "image plus source is not excluded-only" 1 $?
+STUB_NUMSTAT_CASE=spoof guide_excluded_count "$STUB" "$STUB/numstat" >/dev/null
+eq "a log-like filename plus source is not excluded-only" 1 $?
+
 # A filtered-only successful run persists a skip, never a clearance.
 PR_AGENT_JOBS="$STUB/jobs"
 : >"$STUB_GH_LOG"
@@ -1521,6 +1562,24 @@ eq "same-head skip makes no requests" "" "$(cat "$STUB_GH_LOG")"
 STUB_SKIP_REVIEW=1 STUB_SKIP_RC=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi 2>/dev/null
 eq "an unsuccessful skip-looking run is an error" 1 $?
 case "$(cat "$STUB_GH_LOG")" in *--method*) fail "an error must not post a skip" ;; esac
+
+# Partial coverage must not preserve the model's clean phrase or file names.
+: >"$STUB_GH_LOG"
+STUB_PARTIAL_REVIEW=1 advise_pr_agent yoshi/alpha 7 head999 base123 '[]' yoshi
+contains "partial review is marked" "$(cat "$STUB_GH_LOG")" 'head=head999 result=partial'
+contains "partial review reports omitted count" "$(cat "$STUB_GH_LOG")" '4 file(s)'
+case "$(cat "$STUB_GH_LOG")" in *"No major issues detected"*) fail "partial comment exposes a pass phrase" ;; esac
+
+# Pruning can remove deletion-only hunks without listing affected files.
+: >"$STUB_GH_LOG"
+STUB_PRUNED_REVIEW=1 advise_pr_agent yoshi/alpha 7 head999 base123 '[]' yoshi
+contains "pruned review is marked partial" "$(cat "$STUB_GH_LOG")" 'result=partial'
+contains "pruned review does not invent a count" "$(cat "$STUB_GH_LOG")" 'number of affected files is unavailable'
+
+: >"$STUB_GH_LOG"
+STUB_FAILED_CHUNK=1 advise_pr_agent yoshi/alpha 7 head999 base123 '[]' yoshi
+contains "failed chunk is marked partial" "$(cat "$STUB_GH_LOG")" 'result=partial'
+case "$(cat "$STUB_GH_LOG")" in *"No major issues detected"*) fail "failed chunk must not carry a pass phrase" ;; esac
 
 # --- pr-agent worker: answers ready jobs once ---
 cat >"$STUB/bin/python" <<'STUBEOF'
