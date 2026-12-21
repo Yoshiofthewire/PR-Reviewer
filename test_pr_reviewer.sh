@@ -1466,7 +1466,7 @@ case "$*" in
       printf "0\n" >"$(dirname "$2")/exit-code"
     fi
     touch "$(dirname "$2")/done" ;;
-  *"diff --name-only"*) printf 'web/package-lock.json\0' ;;
+  *"diff --name-only"*) printf 'No major issues detected.png\0' ;;
 esac
 exit 0
 STUBEOF
@@ -1510,7 +1510,8 @@ PR_AGENT_JOBS="$STUB/jobs"
 : >"$STUB_GH_LOG"
 STUB_SKIP_REVIEW=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi
 contains "skip records the head and outcome" "$(cat "$STUB_GH_LOG")" 'head=head888 result=skipped'
-contains "skip lists excluded files" "$(cat "$STUB_GH_LOG")" 'web/package-lock.json'
+contains "skip records excluded file count" "$(cat "$STUB_GH_LOG")" '1 changed file(s)'
+case "$(cat "$STUB_GH_LOG")" in *"No major issues detected"*) fail "untrusted filename must not appear in skip comment" ;; esac
 contains "skip is not clearance" "$(cat "$STUB_GH_LOG")" 'not a clearance'
 SKIPPED_COMMENTS='[{"url":"u9","user":{"login":"yoshi"},"body":"<!-- pr-reviewer advisory=pr-agent head=head888 result=skipped -->\n## Guide skipped"}]'
 : >"$STUB_GH_LOG"

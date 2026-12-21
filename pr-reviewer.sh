@@ -621,14 +621,17 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       grep -Eq 'PR has no (analyzable )?files: base, skipping review' "$job/log" &&
       ! grep -Eq 'ERROR|Traceback|Failed to (review|generate)' "$job/log"; then
       # Persist the skip in the same advisory comment so only a new head retries.
-      # JSON quoting keeps arbitrary file names from becoming Markdown markup.
-      local excluded
+      # Do not include PR-controlled names in the comment. A filename could
+      # otherwise contain a phrase interpreted by an external review gate.
+      local excluded excluded_count
       excluded=$(git -C "$job/repo" diff --name-only -z base HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))') || excluded=""
       if [[ -n $excluded && $excluded != '[]' ]]; then
+        excluded_count=$(jq 'length' <<<"$excluded") || return 1
+        printf 'pr-agent: excluded files for %s#%s: %s\n' "$repo" "$number" "$(jq -c . <<<"$excluded")" >&2
         {
           printf '<!-- pr-reviewer advisory=pr-agent head=%s result=skipped -->\n' "$head"
           printf '## Guide skipped — no analyzable files\n\n'
-          printf 'All changed files were excluded by the reviewer filters or could not be read as text. No review was performed.\n\nExcluded files (JSON):\n\n    %s\n' "$(jq -c . <<<"$excluded")"
+          printf 'No review was performed. %s changed file(s) were excluded by reviewer filters or could not be read as text. See the pull request Files tab for the file list.\n' "$excluded_count"
           printf '\n---\nAdvisory only: this is not a clearance and does not satisfy a review gate.\n%s\n' "$(signature "$PR_AGENT_MODEL" pr-agent)"
         } >"$job/body"
         upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
