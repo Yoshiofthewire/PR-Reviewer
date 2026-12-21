@@ -1615,5 +1615,31 @@ MANY=$(for i in $(seq 1 25); do printf 'generated\tdist/f%s.js\n' "$i"; done)
 contains "long lists are capped" "$(omission_note "$MANY" L)" ', and 5 more'
 lacks "the cap hides the 21st name" "$(omission_note "$MANY" L)" 'dist/f21.js'
 
+# Installer must never enable a duplicate security reviewer.
+cat >"$STUB/bin/systemctl" <<'INSTALLSTUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$INSTALL_SYSTEMCTL_LOG"
+if [[ $* == *"show pr-reviewer-security.service"* ]]; then
+  [[ ${INSTALL_QUERY_FAIL:-0} == 1 ]] && exit 1
+  printf '%s\n' "${INSTALL_LOAD_STATE:-not-found}"
+fi
+INSTALLSTUB
+chmod +x "$STUB/bin/systemctl"
+export INSTALL_SYSTEMCTL_LOG="$STUB/install-systemctl.log"
+: >"$INSTALL_SYSTEMCTL_LOG"
+INSTALL_LOAD_STATE=loaded XDG_CONFIG_HOME="$STUB/blocked-config" XDG_STATE_HOME="$STUB/blocked-state" ./install.sh >"$STUB/install-out" 2>&1
+eq "installer refuses an existing security service" 1 $?
+contains "installer names the existing service" "$(cat "$STUB/install-out")" 'pr-reviewer-security.service'
+[[ ! -e "$STUB/blocked-config" ]] || fail "installer must not create units when blocked"
+lacks "installer must not enable the timer when blocked" "$(cat "$INSTALL_SYSTEMCTL_LOG")" 'enable --now'
+: >"$INSTALL_SYSTEMCTL_LOG"
+INSTALL_QUERY_FAIL=1 XDG_CONFIG_HOME="$STUB/error-config" XDG_STATE_HOME="$STUB/error-state" ./install.sh >/dev/null 2>&1
+eq "installer fails closed when service query fails" 1 $?
+[[ ! -e "$STUB/error-config" ]] || fail "installer must not create units on query failure"
+: >"$INSTALL_SYSTEMCTL_LOG"
+XDG_CONFIG_HOME="$STUB/good-config" XDG_STATE_HOME="$STUB/good-state" ./install.sh >/dev/null 2>&1
+eq "installer works when dedicated service is absent" 0 $?
+contains "installer enables the timer when safe" "$(cat "$INSTALL_SYSTEMCTL_LOG")" 'enable --now pr-reviewer.timer'
+
 [[ $fails -eq 0 ]] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "all checks passed"
