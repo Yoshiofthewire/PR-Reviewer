@@ -608,7 +608,7 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       sleep 5
       waited=$((waited + 5))
     done
-    if [[ -s $job/review.md ]]; then
+    if [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 && -s $job/review.md ]] && ! grep -q "Failed to review PR" "$job/review.md"; then
       {
         printf '<!-- pr-reviewer advisory=pr-agent head=%s -->\n' "$head"
         cat "$job/review.md"
@@ -616,6 +616,23 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
           "$(signature "$PR_AGENT_MODEL" pr-agent)"
       } >"$job/body"
       upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
+    elif [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 ]] &&
+      [[ -f $job/log ]] &&
+      grep -Eq 'PR has no (analyzable )?files: base, skipping review' "$job/log" &&
+      ! grep -Eq 'ERROR|Traceback|Failed to (review|generate)' "$job/log"; then
+      # Persist the skip in the same advisory comment so only a new head retries.
+      # JSON quoting keeps arbitrary file names from becoming Markdown markup.
+      local excluded
+      excluded=$(git -C "$job/repo" diff --name-only -z base HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))') || excluded=""
+      if [[ -n $excluded && $excluded != '[]' ]]; then
+        {
+          printf '<!-- pr-reviewer advisory=pr-agent head=%s result=skipped -->\n' "$head"
+          printf '## Guide skipped — no analyzable files\n\n'
+          printf 'All changed files were excluded by the reviewer filters or could not be read as text. No review was performed.\n\nExcluded files (JSON):\n\n    %s\n' "$(jq -c . <<<"$excluded")"
+          printf '\n---\nAdvisory only: this is not a clearance and does not satisfy a review gate.\n%s\n' "$(signature "$PR_AGENT_MODEL" pr-agent)"
+        } >"$job/body"
+        upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
+      fi
     else
       echo "--- pr-agent: no review after ${waited}s ---" >&2
       [[ -r $job/log ]] && tail -5 "$job/log" >&2

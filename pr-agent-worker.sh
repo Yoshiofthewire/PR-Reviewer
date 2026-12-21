@@ -8,6 +8,8 @@ for ready in "${PR_AGENT_JOBS:-/jobs}"/job.*/ready; do
   (cd "$job/repo" && LOCAL__REVIEW_PATH="$job/review.md" \
     timeout "${PR_AGENT_RUN_TIMEOUT:-540}" python /app/pr_agent/cli.py --pr_url base review) \
     >"$job/log" 2>&1
+  rc=$?
+  printf "%s\n" "$rc" >"$job/exit-code"
   touch "$job/done"
 done
 exit 0

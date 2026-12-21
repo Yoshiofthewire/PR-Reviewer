@@ -1458,8 +1458,15 @@ case "$*" in
   *commit-tree*) echo c0ffee ;;
   *checkout*)
     [[ -n ${STUB_NO_WORKER:-} ]] && exit 0
-    printf '## PR Reviewer Guide\nlooks fine\n' >"$(dirname "$2")/review.md"
+    if [[ -n ${STUB_SKIP_REVIEW:-} ]]; then
+      printf 'PR has no analyzable files: base, skipping review\n' >"$(dirname "$2")/log"
+      printf '%s\n' "${STUB_SKIP_RC:-0}" >"$(dirname "$2")/exit-code"
+    else
+      printf '## PR Reviewer Guide\nlooks fine\n' >"$(dirname "$2")/review.md"
+      printf "0\n" >"$(dirname "$2")/exit-code"
+    fi
     touch "$(dirname "$2")/done" ;;
+  *"diff --name-only"*) printf 'web/package-lock.json\0' ;;
 esac
 exit 0
 STUBEOF
@@ -1497,6 +1504,22 @@ mkdir -p "$PR_AGENT_JOBS/job.stale"
 reap_stale_checkouts
 eq "stale pr-agent jobs are reaped" '' "$(ls "$PR_AGENT_JOBS")"
 PR_AGENT_JOBS=""
+
+# A filtered-only successful run persists a skip, never a clearance.
+PR_AGENT_JOBS="$STUB/jobs"
+: >"$STUB_GH_LOG"
+STUB_SKIP_REVIEW=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi
+contains "skip records the head and outcome" "$(cat "$STUB_GH_LOG")" 'head=head888 result=skipped'
+contains "skip lists excluded files" "$(cat "$STUB_GH_LOG")" 'web/package-lock.json'
+contains "skip is not clearance" "$(cat "$STUB_GH_LOG")" 'not a clearance'
+SKIPPED_COMMENTS='[{"url":"u9","user":{"login":"yoshi"},"body":"<!-- pr-reviewer advisory=pr-agent head=head888 result=skipped -->\n## Guide skipped"}]'
+: >"$STUB_GH_LOG"
+rc "a recorded skip is not retried at the same head" 0 advise_pr_agent yoshi/alpha 7 head888 base123 "$SKIPPED_COMMENTS" yoshi
+eq "same-head skip makes no requests" "" "$(cat "$STUB_GH_LOG")"
+: >"$STUB_GH_LOG"
+STUB_SKIP_REVIEW=1 STUB_SKIP_RC=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi 2>/dev/null
+eq "an unsuccessful skip-looking run is an error" 1 $?
+case "$(cat "$STUB_GH_LOG")" in *--method*) fail "an error must not post a skip" ;; esac
 
 # --- pr-agent worker: answers ready jobs once ---
 cat >"$STUB/bin/python" <<'STUBEOF'
