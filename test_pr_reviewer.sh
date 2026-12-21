@@ -246,7 +246,7 @@ source ./pr-reviewer.sh
 # Legacy unit tests exercise review mechanics with short synthetic heads.
 # Authorization itself is exercised with real 40-character heads separately.
 review_authorized() { return 0; }
-REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 eq "Codex is the default backend" codex "$REVIEW_BACKEND"
 eq "6.1 Sol is the default model" gpt-6.1-sol "$CODEX_MODEL"
 parse_args --backend claude
@@ -325,7 +325,7 @@ rc "an empty queue is a clean tick" 0 review_queue yoshi ""
 unset -f review_pr
 source ./pr-reviewer.sh
 review_authorized() { return 0; }
-REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export REVIEW_AUTH_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 STUB_ORGS_FAIL=1 rc "discover_prs fails when org lookup fails" 1 discover_prs
 

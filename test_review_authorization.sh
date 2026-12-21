@@ -33,6 +33,6 @@ assert_deny "$(meta "$sha" "$repo" stranger)" malformed
 printf '{"org/repo#1":"%s"}\n' "$sha" >"$approval"; chmod 644 "$approval"
 assert_deny "$(meta "$sha" "$repo" stranger)" unsafe-permissions
 gh() { return 1; }
-REVIEW_APPROVAL_FILE="$approval"
+export REVIEW_APPROVAL_FILE="$approval"
 if review_authorized "$repo" 1 "$sha"; then echo "FAIL API error" >&2; exit 1; fi
 echo "authorization tests passed"
