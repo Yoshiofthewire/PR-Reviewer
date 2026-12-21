@@ -59,18 +59,18 @@ render_comment() { # render_comment <persona> <model> <head> <seen> <verdict> <b
   local persona="$1" model="$2" head="$3" seen="$4" verdict="$5" body="$6" fp="${7:-}" status
   status="changes required"
   [[ $verdict == cleared ]] && status="cleared"
-  printf '%s\n## %s - %s\n\n%s\n\n---\n%s\n' \
+  printf '%s\n## %s - %s @ %s\n\n%s\n\n---\n%s\n' \
     "$(state_emit "$persona" "$head" "$seen" "$verdict" "$fp")" \
-    "${PERSONA_TITLE[$persona]}" "$status" "$body" \
+    "${PERSONA_TITLE[$persona]}" "$status" "${head:0:8}" "$body" \
     "$(signature "$model" "${PERSONA_SKILL[$persona]}")"
 }
 
 render_summary() { # render_summary <head> <seen> <cleared-count> <status-lines>
   local head="$1" seen="$2" cleared="$3" lines="$4" verdict=open
   [[ $cleared -eq ${#PERSONA_ORDER[@]} ]] && verdict=cleared
-  printf '%s\n## Autonomous review - %s/%s personas cleared\n\n%s\n\n_Merging remains a human decision; this bot never approves._\n' \
+  printf '%s\n## Autonomous review - %s/%s personas cleared @ %s\n\n%s\n\n_Merging remains a human decision; this bot never approves._\n' \
     "$(state_emit summary "$head" "$seen" "$verdict")" \
-    "$cleared" "${#PERSONA_ORDER[@]}" "$lines"
+    "$cleared" "${#PERSONA_ORDER[@]}" "${head:0:8}" "$lines"
 }
 
 # Fails closed: anything that isn't unambiguously private (isPrivate:true) is

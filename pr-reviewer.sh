@@ -70,6 +70,13 @@ gh() {
   local out err rc attempt reset wait
   out=$(mktemp) && err=$(mktemp) || return 1
   for attempt in 1 2 3 4 5; do
+    if [[ -n ${GH_WRITE_REPO:-} && ${1:-} == api && ${2:-} == --method ]]; then
+      if ! review_authorized "$GH_WRITE_REPO" "$GH_WRITE_NUMBER" "$REVIEW_AUTH_HEAD"; then
+        echo "Authorization or head changed before publication" >&2
+        rm -f "$out" "$err"
+        return 1
+      fi
+    fi
     command gh "$@" >"$out" 2>"$err"
     rc=$?
     if [[ $rc -eq 0 || $attempt -eq 5 ]] || ! grep -qi 'rate limit' "$err"; then break; fi
@@ -94,8 +101,12 @@ resolve_owners() {
 # One aligned decision per line, on stderr so stdout stays machine-readable TSV.
 # Every path that drops a pull request logs here, so a skip is never silent.
 log_pr() { # log_pr <action> <repo#number> <detail>
-  printf '  %-7s %-44s %s\n' "$1" "$2" "$3" >&2
-  status_event "$@"
+  local action pr detail
+  action=$(LC_ALL=C printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
+  pr=$(LC_ALL=C printf '%s' "$2" | LC_ALL=C tr -d '\000-\037\177')
+  detail=$(LC_ALL=C printf '%s' "$3" | LC_ALL=C tr -d '\000-\037\177')
+  printf '  %-7s %-44s %s\n' "$action" "$pr" "$detail" >&2
+  status_event "$action" "$pr" "$detail"
 }
 
 # Reviews outlive their tick in history.jsonl; everything else starts afresh.
@@ -470,7 +481,7 @@ upsert_comment() { # upsert_comment <repo> <number> <comment-url> <body-file>
     cat "$file"
     return 0
   fi
-  local payload rc
+  local payload rc GH_WRITE_REPO="$repo" GH_WRITE_NUMBER="$number"
   # A file, not stdin, so a rate-limited post can be resent.
   payload=$(mktemp) || return 1
   jq -n --rawfile body "$file" '{body: $body}' >"$payload" || { rm -f "$payload"; return 1; }
@@ -747,8 +758,8 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   # so a push mid-tick cannot pair one revision's review with another's head.
   meta=$(gh pr view --repo "$repo" "$number" --json headRefOid,updatedAt,baseRefOid \
     --jq '[.headRefOid, .updatedAt, .baseRefOid] | join("|")') || {
-    log_pr approval "$repo#$number" "Head unavailable"
-    return 3
+    log_pr FAILED "$repo#$number" "Head unavailable"
+    return 1
   }
   # "|", not a tab: read merges runs of whitespace separators, shifting fields.
   IFS='|' read -r head_sha updated base_sha <<<"$meta"
@@ -829,18 +840,18 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       continue
     fi
     body="$(state_emit "$persona" "$head_sha" "${ST_SEEN[$persona]}" "${VERDICTS[$persona]}" "$fp")"
-    body+=$'\n'"${BODY[$persona]#*$'\n'}"
+    body+=$'\n'"$(printf '%s' "${BODY[$persona]#*$'\n'}" | sed -E "1s/ @ [0-9a-f]{1,40}$//; 1s/$/ @ ${head_sha:0:8}/")"
     out=$(mktemp) || return 1
     printf '%s\n' "$body" >"$out"
     if upsert_comment "$repo" "$number" "${URL[$persona]}" "$out"; then
       ST_HEAD[$persona]=$head_sha
       BODY[$persona]=$body
+      log_pr carry "$repo#$number" "$persona: changed files unchanged at ${head_sha:0:8}; review carried forward"
+      status_event current "$repo#$number" "$persona: ${VERDICTS[$persona]:-not yet reviewed} at ${head_sha:0:8}"
     else
       rc=1
     fi
     rm -f "$out"
-    log_pr carry "$repo#$number" "$persona: changed files unchanged at ${head_sha:0:8}; review carried forward"
-    status_event current "$repo#$number" "$persona: ${VERDICTS[$persona]:-not yet reviewed} at ${head_sha:0:8}"
   done
   if [[ ${#kept[@]} -eq 0 ]]; then
     out=$(mktemp) || return 1
@@ -950,7 +961,6 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     fi
     # Source left unreviewed means the change was not fully seen.
     [[ -n $incomplete ]] && verdict=open
-    log_pr '' "$repo#$number" "$persona: $verdict after $((SECONDS - t0))s"
     review_authorized "$repo" "$number" "$head_sha" || { rc=1; continue; }
     if [[ $persona == security && $IS_PUBLIC == 1 ]]; then
       report_ref=$(deliver_full_finding "$repo" "$number" "$head_sha" "$verdict" "$stripped") ||
@@ -965,6 +975,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       VERDICTS[$persona]=$verdict
       ST_HEAD[$persona]=$head_sha
       BODY[$persona]=$(cat "$WORK_DIR/body.$tag")
+      log_pr '' "$repo#$number" "$persona: $verdict after $((SECONDS - t0))s"
     else
       rc=1
     fi

@@ -74,8 +74,17 @@ every PR that needs it in one go, ignoring `MAX_PRS_PER_TICK`, with
 ## Review authorization
 
 Only trusted authors on a branch in the target repository are reviewed without
-a head-specific approval. `TRUSTED_REVIEW_AUTHORS` is a comma-separated list
-that defaults to `Yoshiofthewire,ky-bot-omatic`. Bot controls remain separate. Other authors and fork PRs wait for approval. The
+a head-specific approval. `TRUSTED_REVIEW_AUTHORS` is a comma-separated list of
+`login:numeric-GitHub-user-ID` pairs. It defaults to
+`Yoshiofthewire:7701793,ky-bot-omatic[bot]:362695539`; bot review controls still
+apply. Verify IDs with the GitHub API before changing the list. Other authors
+and fork PRs wait for approval. Branches in our own repositories are trusted
+because only trusted accounts can push to them. Before giving anyone else write
+access, change this rule so that their heads need approval. Bots with their own
+write tokens in Actions count as trusted accounts. The Guide worker processes
+only approved content; authorization is checked again before publication, not
+before its model call. Approval is for content, so an A → B → A transition may
+reuse the approval for A. The
 reviewer account reads a local JSON object from
 `~/.config/pr-reviewer/approved-heads.json`, or from `REVIEW_APPROVAL_FILE`.
 Keys are lower-case `owner/repo#number`, and values are the full 40-character

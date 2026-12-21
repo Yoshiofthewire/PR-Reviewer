@@ -36,7 +36,7 @@ services:
       WORK_DIR: /tmp/pr-reviewer
       XDG_STATE_HOME: /state
       REVIEW_APPROVAL_FILE: /state/approved-heads.json
-      TRUSTED_REVIEW_AUTHORS: ${TRUSTED_REVIEW_AUTHORS:-Yoshiofthewire,ky-bot-omatic}
+      TRUSTED_REVIEW_AUTHORS: "${TRUSTED_REVIEW_AUTHORS:-Yoshiofthewire:7701793,ky-bot-omatic[bot]:362695539}"
       HANDOFF_URL: ${HANDOFF_URL:-}
       HANDOFF_TOKEN: ${HANDOFF_TOKEN:-}
       REPOSITORIES: ${REPOSITORIES:-}

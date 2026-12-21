@@ -986,6 +986,8 @@ OUT_A=$(review_pr yoshi/alpha 1 yoshi)
 
 contains "review_pr renders security's state block with the head sha" "$OUT_A" \
   'persona=security head=abc123'
+contains "security heading names reviewed head" "$OUT_A" '## Security review - changes required @ abc123'
+contains "summary heading names reviewed head" "$OUT_A" '## Autonomous review - 0/1 personas cleared @ abc123'
 contains "security comment is signed" "$OUT_A" "$(signature "$CLAUDE_MODEL" security-audit)"
 eq "first review renders one persona comment and one summary" 2 "$(grep -c '^<!-- pr-reviewer persona=' <<<"$OUT_A")"
 
@@ -1043,7 +1045,8 @@ lacks "a failed re-review makes no GitHub write" "$(cat "$STUB_GH_LOG")" '--meth
 cp "$STUB/claude.ok" "$STUB/bin/claude"
 
 : >"$STUB_GH_LOG"
-DRY_RUN="" STUB_POST_FAIL=1 rc "a failed persona write propagates" 1 review_pr yoshi/alpha 1 yoshi 2>/dev/null
+DRY_RUN="" STUB_POST_FAIL=1 rc "a failed persona write propagates" 1 review_pr yoshi/alpha 1 yoshi 2>"$STUB/failed-post.err"
+lacks "failed post never logs cleared" "$(cat "$STUB/failed-post.err")" 'security: cleared after'
 eq "a failed persona write prevents the summary write" 1 "$(grep -c '^api --method' "$STUB_GH_LOG")"
 
 # --- Settle window, carried-forward reviews, and check mode ---
@@ -1561,6 +1564,8 @@ STATUS_DIR="$STUB/status"; mkdir -p "$STATUS_DIR"
 start_status_feed
 eq "a scan opens the feed with its timings" "120 $SETTLE_SECONDS" "$(jq -r 'select(.a == "tick").d' "$STATUS_DIR/events.jsonl")"
 log_pr check 'yoshi/alpha#7' 'a "quoted" <b>title</b>' 2>/dev/null
+STATUS_DIR='' log_pr check $'yoshi/alpha#7\e' $'bad\e[31m\001title' 2>"$STUB/control.log"
+if LC_ALL=C grep -q '[[:cntrl:]]' <(tr -d '\n' <"$STUB/control.log"); then fail 'terminal control characters must not reach logs'; fi
 log_pr '' 'yoshi/alpha#7' 'security: running security-audit (codex/high)…' 2>/dev/null
 log_pr '' 'yoshi/alpha#7' 'security: cleared after 30s' 2>/dev/null
 log_pr 'done' 'yoshi/alpha#7' '1/1 personas cleared' 2>/dev/null
