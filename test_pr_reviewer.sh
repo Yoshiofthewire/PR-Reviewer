@@ -1047,7 +1047,29 @@ printf 'auth/verify.go\tmodified\t%s\t\n' 22222222222222222222222222222222222222
 stub_fp() { { LC_ALL=C sort "$1"; echo 'diff --git a/x b/x'; } | git hash-object --stdin; }
 FP1=$(stub_fp "$STUB/files1.tsv")
 FP2=$(stub_fp "$STUB/files2.tsv")
-jq -n --arg s "$(render_comment security "$CLAUDE_MODEL" oldsha "$NO_REPLIES" cleared 'Sec ok.' "$FP1")" \
+# These mechanics tests provide an authorized same-repository head.
+carry_authorized() { return 0; }
+export IS_PUBLIC=0
+mkdir -p "$STUB/protected-key"
+printf '0123456789abcdef0123456789abcdef' >"$STUB/protected-key/carry.key"
+chmod 600 "$STUB/protected-key/carry.key"
+export HIDE_FROM_MODELS="$STUB/protected-key" REVIEW_CARRY_KEY_FILE="$STUB/protected-key/carry.key"
+# Used by review_config_fingerprint through Bash dynamic scope.
+# shellcheck disable=SC2034
+model_jail=(bwrap --dev-bind / / --tmpfs "$HIDE_FROM_MODELS" --die-with-parent --)
+CARRY_CONFIG=$(review_config_fingerprint security)
+[[ $CARRY_CONFIG =~ ^[0-9a-f]{64}$ ]] || fail "carry fingerprint must be an HMAC"
+REVIEW_CARRY_KEY_FILE="$STUB/not-protected.key" review_config_fingerprint security >/dev/null 2>&1
+eq "missing or unprotected key disables carry" 1 $?
+chmod 644 "$REVIEW_CARRY_KEY_FILE"
+review_config_fingerprint security >/dev/null 2>&1
+eq "a publicly readable key disables carry" 1 $?
+chmod 600 "$REVIEW_CARRY_KEY_FILE"
+printf 'abcdef0123456789abcdef0123456789' >"$REVIEW_CARRY_KEY_FILE"
+CHANGED_CARRY_CONFIG=$(review_config_fingerprint security)
+[[ $CHANGED_CARRY_CONFIG != "$CARRY_CONFIG" ]] || fail "changing key must invalidate carry"
+printf '0123456789abcdef0123456789abcdef' >"$REVIEW_CARRY_KEY_FILE"
+jq -n --arg s "$(render_comment security "$CLAUDE_MODEL" oldsha "$NO_REPLIES" cleared 'Sec ok.' "$FP1" "$CARRY_CONFIG")" \
   '[{user:{login:"yoshi"}, url:"https://api/comments/10", updated_at:"2026-08-26T09:00:00Z", body:$s}]' \
   >"$STUB/comments-carry.json"
 jq '. + [{user:{login:"alice"}, url:"https://api/comments/12", updated_at:"2026-08-27T09:00:00Z", body:"That finding is wrong."}]' \
@@ -1059,8 +1081,28 @@ CARRY_OUT=$(review_pr yoshi/alpha 1 yoshi)
 eq "a merge that leaves the changed files alone is up to date" 2 "$?"
 eq "a carried review makes no model call" '' "$(cat "$STUB_CLAUDE_LOG")"
 contains "the security marker moves to the new head" "$CARRY_OUT" \
-  "persona=security head=newsha seen=$NO_REPLIES verdict=cleared files=$FP1 -->"
+  "persona=security head=newsha seen=$NO_REPLIES verdict=cleared files=$FP1 model=$CLAUDE_MODEL config=$CARRY_CONFIG -->"
 contains "the carried comment keeps its review text" "$CARRY_OUT" 'Sec ok.'
+contains "the carried comment names its origin" "$CARRY_OUT" "Carried forward from oldsha, reviewed by $CLAUDE_MODEL."
+: >"$STUB_CLAUDE_LOG"
+REVIEW_CONFIG_VERSION=changed review_pr yoshi/alpha 1 yoshi >/dev/null
+contains "changed review configuration forces a fresh review" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+: >"$STUB_CLAUDE_LOG"
+CODEX_MODEL=changed review_pr yoshi/alpha 1 yoshi >/dev/null
+contains "changed model configuration forces a fresh review" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+jq '.[0].body |= sub("model=[^ ]+"; "model=retired-model")' "$STUB/comments-carry.json" >"$STUB/comments-old-model.json"
+: >"$STUB_CLAUDE_LOG"
+STUB_COMMENTS_FILE="$STUB/comments-old-model.json" review_pr yoshi/alpha 1 yoshi >/dev/null
+contains "a verdict from a different model cannot carry" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+jq '.[0].body |= sub(" config=[^ ]+"; "")' "$STUB/comments-carry.json" >"$STUB/comments-no-config.json"
+: >"$STUB_CLAUDE_LOG"
+STUB_COMMENTS_FILE="$STUB/comments-no-config.json" review_pr yoshi/alpha 1 yoshi >/dev/null
+contains "an unversioned old verdict cannot carry" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+: >"$STUB_CLAUDE_LOG"
+carry_authorized() { return 1; }
+review_pr yoshi/alpha 1 yoshi >/dev/null
+contains "an unapproved outside head cannot carry" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+carry_authorized() { return 0; }
 eq "a carried comment keeps one marker" 1 "$(grep -c 'persona=security' <<<"$CARRY_OUT")"
 
 STUB_COMMENTS_FILE="$STUB/comments-carry-reply.json" review_pr yoshi/alpha 1 yoshi >/dev/null
@@ -1079,7 +1121,7 @@ eq "check mode makes no model call" '' "$(cat "$STUB_CLAUDE_LOG")"
 lacks "check mode writes no comment for an unreviewed change" "$(cat "$STUB_GH_LOG")" '--method'
 CHANGED_OUT=$(review_pr yoshi/alpha 1 yoshi)
 contains "a change to the PR's own files is reviewed" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
-contains "the new review records the new fingerprint" "$CHANGED_OUT" "files=$FP2 -->"
+contains "the new review records the new fingerprint" "$CHANGED_OUT" "files=$FP2 model="
 contains "the fingerprint is read for the exact head SHA" "$(cat "$STUB_GH_LOG")" 'compare/base123...newsha --jq'
 contains "the diff is read for the exact head SHA" "$(cat "$STUB_GH_LOG")" \
   'compare/base123...newsha -H Accept: application/vnd.github.diff'
@@ -1614,6 +1656,24 @@ contains "generated is named as not reviewed" "$NOTE" 'Generated, not reviewed (
 MANY=$(for i in $(seq 1 25); do printf 'generated\tdist/f%s.js\n' "$i"; done)
 contains "long lists are capped" "$(omission_note "$MANY" L)" ', and 5 more'
 lacks "the cap hides the 21st name" "$(omission_note "$MANY" L)" 'dist/f21.js'
+
+# Exercise the actual carry authorization path without network access.
+unset -f carry_authorized
+source ./pr-reviewer.sh
+gh() {
+  jq -n --arg head "$TEST_CARRY_HEAD" --arg repo "$TEST_CARRY_SOURCE" \
+    --arg author "$TEST_CARRY_AUTHOR" \
+    '{head:{sha:$head,repo:{full_name:$repo}},base:{repo:{full_name:"Org/Repo"}},user:{login:$author,type:"User"}}'
+}
+TEST_CARRY_HEAD=head1 TEST_CARRY_SOURCE=Org/Repo TEST_CARRY_AUTHOR=Yoshiofthewire
+rc "trusted same-repository head may carry" 0 carry_authorized Org/Repo 1 head1
+TEST_CARRY_SOURCE=Other/Fork
+rc "fork cannot carry without shared authorization" 1 carry_authorized Org/Repo 1 head1
+TEST_CARRY_SOURCE=Org/Repo TEST_CARRY_AUTHOR=unknown
+rc "unknown author cannot carry without shared authorization" 1 carry_authorized Org/Repo 1 head1
+review_authorized() { [[ $3 == approvedhead ]]; }
+rc "shared authorization permits the approved head" 0 carry_authorized Org/Repo 1 approvedhead
+rc "shared authorization rejects a different head" 1 carry_authorized Org/Repo 1 newhead
 
 [[ $fails -eq 0 ]] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "all checks passed"
