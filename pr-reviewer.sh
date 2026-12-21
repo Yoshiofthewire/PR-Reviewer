@@ -608,7 +608,7 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
       sleep 5
       waited=$((waited + 5))
     done
-    if [[ -s $job/review.md ]]; then
+    if [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 && -s $job/review.md ]] && ! grep -q "Failed to review PR" "$job/review.md"; then
       {
         printf '<!-- pr-reviewer advisory=pr-agent head=%s -->\n' "$head"
         cat "$job/review.md"
@@ -616,6 +616,26 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
           "$(signature "$PR_AGENT_MODEL" pr-agent)"
       } >"$job/body"
       upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
+    elif [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 ]] &&
+      [[ -f $job/log ]] &&
+      grep -Eq 'PR has no (analyzable )?files: base, skipping review' "$job/log" &&
+      ! grep -Eq 'ERROR|Traceback|Failed to (review|generate)' "$job/log"; then
+      # Persist the skip in the same advisory comment so only a new head retries.
+      # Do not include PR-controlled names in the comment. A filename could
+      # otherwise contain a phrase interpreted by an external review gate.
+      local excluded excluded_count
+      excluded=$(git -C "$job/repo" diff --name-only -z base HEAD | jq -Rs 'split("\u0000") | map(select(length > 0))') || excluded=""
+      if [[ -n $excluded && $excluded != '[]' ]]; then
+        excluded_count=$(jq 'length' <<<"$excluded") || return 1
+        printf 'pr-agent: excluded files for %s#%s: %s\n' "$repo" "$number" "$(jq -c . <<<"$excluded")" >&2
+        {
+          printf '<!-- pr-reviewer advisory=pr-agent head=%s result=skipped -->\n' "$head"
+          printf '## Guide skipped — no analyzable files\n\n'
+          printf 'No review was performed. %s changed file(s) were excluded by reviewer filters or could not be read as text. See the pull request Files tab for the file list.\n' "$excluded_count"
+          printf '\n---\nAdvisory only: this is not a clearance and does not satisfy a review gate.\n%s\n' "$(signature "$PR_AGENT_MODEL" pr-agent)"
+        } >"$job/body"
+        upsert_comment "$repo" "$number" "$url" "$job/body" && rc=0
+      fi
     else
       echo "--- pr-agent: no review after ${waited}s ---" >&2
       [[ -r $job/log ]] && tail -5 "$job/log" >&2
