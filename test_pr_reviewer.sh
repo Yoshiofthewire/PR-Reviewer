@@ -1168,6 +1168,7 @@ echo "$pass" >>"$STUB_KEY_LOG"
 calls=$(grep -cx "$pass" "$STUB_KEY_LOG")
 if [[ $pass == "${STUB_REFUSE_PASS:-}" && $calls -le ${STUB_REFUSALS:-0} ]]; then
   echo "${STUB_REFUSE_TEXT:-ERROR: You’re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys.}" >&2
+  for ((n = 0; n < ${STUB_REFUSE_TAIL:-0}; n++)); do echo 'diagnostic' >&2; done
   echo 'partial untrusted output'; exit 1
 fi
 verdict=CLEARED; [[ $pass == "${STUB_OPEN_PASS:-}" ]] && verdict=CHANGES_REQUIRED
@@ -1200,6 +1201,9 @@ export STUB_OPEN_PASS=1; key_review
 contains "a finding before the retry still blocks clearance" "$KEY_OUT" 'verdict=open'
 contains "and its report is kept" "$KEY_OUT" 'Report of pass 1'
 unset STUB_OPEN_PASS
+export STUB_REFUSE_TAIL=30; key_review
+eq "a refusal followed by other output still counts" '1 2 2 3 ' "$KEY_CALLS"
+unset STUB_REFUSE_TAIL
 export STUB_REFUSALS=2; key_review
 eq "the third attempt may succeed" '1 2 2 2 3 ' "$KEY_CALLS"
 export STUB_REFUSALS=9; key_review

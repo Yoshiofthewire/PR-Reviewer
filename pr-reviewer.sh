@@ -360,7 +360,7 @@ run_codex_once() { # run_codex_once <persona> <dir> <prompt-file>; 75 = hardware
     # OpenAI drops a response at random with this error although the login is
     # valid (openai/codex#59048), so run_codex may ask again.
     grep -q '^ERROR: .*not authenticated with one of your authorized hardware keys' \
-      < <(tail -20 "$runtime/stderr") && prc=75
+      "$runtime/stderr" && prc=75
   fi
   rm -rf "$runtime"
   return "$prc"
