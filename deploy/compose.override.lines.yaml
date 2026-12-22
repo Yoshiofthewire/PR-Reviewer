@@ -1,0 +1,11 @@
+# Lines to add under the existing services in compose.override.yaml. Merge them
+# into the environment blocks that are there; do not replace the file.
+services:
+  reviewer:
+    environment:
+      PR_AGENT_TIMEOUT: "720"
+      PRIORITY_FILE: /state/priority-prs
+  pr-agent:
+    environment:
+      # CONFIG__AI_TIMEOUT: "300" is set here already; keep it, once.
+      PR_AGENT_RUN_TIMEOUT: "660"
