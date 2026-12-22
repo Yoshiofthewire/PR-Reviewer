@@ -1158,6 +1158,68 @@ export STUB_HEAD_SHA=$SAVED_HEAD STUB_COMMENTS_FILE=$SAVED_COMMENTS STUB_REPO_JS
 mv "$STUB/claude.saved" "$STUB/bin/claude"
 unset STUB_DIFF_FILE
 
+# --- run_codex: a hardware-key refusal is asked again, for that pass only ---
+cp "$STUB/bin/codex" "$STUB/codex.saved"
+cat >"$STUB/bin/codex" <<'STUBEOF'
+#!/usr/bin/env bash
+task=$(cat)
+pass=1; [[ $task =~ Diff,\ pass\ ([0-9]+)\ of ]] && pass=${BASH_REMATCH[1]}
+echo "$pass" >>"$STUB_KEY_LOG"
+calls=$(grep -cx "$pass" "$STUB_KEY_LOG")
+if [[ $pass == "${STUB_REFUSE_PASS:-}" && $calls -le ${STUB_REFUSALS:-0} ]]; then
+  echo "${STUB_REFUSE_TEXT:-ERROR: You’re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys.}" >&2
+  for ((n = 0; n < ${STUB_REFUSE_TAIL:-0}; n++)); do echo 'diagnostic' >&2; done
+  echo 'partial untrusted output'; exit 1
+fi
+verdict=CLEARED; [[ $pass == "${STUB_OPEN_PASS:-}" ]] && verdict=CHANGES_REQUIRED
+while [[ $# -gt 0 ]]; do
+  [[ $1 == --output-last-message ]] && { printf 'Report of pass %s\nVERDICT: %s\n' "$pass" "$verdict" >"$2"; break; }
+  shift
+done
+STUBEOF
+chmod +x "$STUB/bin/codex"
+# No Claude either, so a pass that Codex fails has nothing to fall back to.
+cp "$STUB/bin/claude" "$STUB/claude.saved"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$STUB/bin/claude"
+export STUB_KEY_LOG="$STUB/key.log"
+over_file src/keep.go 50 >"$STUB/key.diff"
+over_file src/a.go 400 >>"$STUB/key.diff"
+over_file src/b.go 400 >>"$STUB/key.diff"
+export STUB_REPO_JSON='{"isPrivate":true}' STUB_COMMENTS_FILE="$STUB/comments-empty.json" STUB_HEAD_SHA=keysha
+export STUB_DIFF_FILE="$STUB/key.diff" DRY_RUN=1
+SAVED_WAIT=$CODEX_REFUSAL_WAIT
+REVIEW_BACKEND=codex MAX_DIFF_BYTES=500 CODEX_REFUSAL_WAIT=0
+key_review() { : >"$STUB_KEY_LOG"; KEY_RC=0; KEY_OUT=$(review_pr yoshi/alpha 9 yoshi 2>"$STUB/key.err") || KEY_RC=$?; KEY_CALLS=$(tr '\n' ' ' <"$STUB_KEY_LOG"); }
+STUB_REFUSALS=0 key_review
+eq "the fixture takes three passes" '1 2 3 ' "$KEY_CALLS"
+export STUB_REFUSE_PASS=2 STUB_REFUSALS=1; key_review
+eq "a refused pass runs again and finished passes do not" '1 2 2 3 ' "$KEY_CALLS"
+contains "and the review clears" "$KEY_OUT" 'verdict=cleared'
+contains "the refusal is logged" "$(cat "$STUB/key.err")" 'hardware-key refusal, attempt 1 of 3'
+lacks "refused output is discarded" "$KEY_OUT" 'partial untrusted'
+export STUB_OPEN_PASS=1; key_review
+contains "a finding before the retry still blocks clearance" "$KEY_OUT" 'verdict=open'
+contains "and its report is kept" "$KEY_OUT" 'Report of pass 1'
+unset STUB_OPEN_PASS
+export STUB_REFUSE_TAIL=30; key_review
+eq "a refusal followed by other output still counts" '1 2 2 3 ' "$KEY_CALLS"
+unset STUB_REFUSE_TAIL
+export STUB_REFUSALS=2; key_review
+eq "the third attempt may succeed" '1 2 2 2 3 ' "$KEY_CALLS"
+export STUB_REFUSALS=9; key_review
+eq "three refusals end the review without the later passes" '1 2 2 2 ' "$KEY_CALLS"
+lacks "with no verdict" "$KEY_OUT" 'verdict='
+eq "and the tick reports a failure" 1 "$KEY_RC"
+export STUB_REFUSALS=1 STUB_REFUSE_TEXT='ERROR: stream disconnected'; key_review
+eq "any other failure is not retried" '1 2 ' "$KEY_CALLS"
+export STUB_REFUSE_TEXT='note: not authenticated with one of your authorized hardware keys'; key_review
+eq "the same words outside the error line are not a refusal" '1 2 ' "$KEY_CALLS"
+unset STUB_REFUSE_PASS STUB_REFUSALS STUB_REFUSE_TEXT STUB_KEY_LOG STUB_DIFF_FILE
+REVIEW_BACKEND=$SAVED_BACKEND MAX_DIFF_BYTES=$SAVED_MAX CODEX_REFUSAL_WAIT=$SAVED_WAIT DRY_RUN=$SAVED_DRY
+export STUB_HEAD_SHA=$SAVED_HEAD STUB_COMMENTS_FILE=$SAVED_COMMENTS STUB_REPO_JSON=$SAVED_REPO
+mv "$STUB/codex.saved" "$STUB/bin/codex"
+mv "$STUB/claude.saved" "$STUB/bin/claude"
+
 # --- split_overflow: parts break between files and hunks, never without headers ---
 SPLIT_DIR=$(mktemp -d)
 { printf 'diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n'
