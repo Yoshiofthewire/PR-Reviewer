@@ -26,6 +26,8 @@ MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-180000}"
 # Built output the size budget drops first. Brackets, not backslashes: awk -v eats escapes.
 # Extra passes for source that does not fit; past this the review cannot clear.
 MAX_REVIEW_PASSES="${MAX_REVIEW_PASSES:-5}"
+# Seconds before the first retry of a hardware-key refusal; the second waits twice that.
+CODEX_REFUSAL_WAIT="${CODEX_REFUSAL_WAIT:-15}"
 GENERATED_PATHS="${GENERATED_PATHS:-(^|/)dist/.*[.](js|css|html|map)$|[.]min[.](js|css)$|[.]map$}"
 REVIEW_BACKEND="${REVIEW_BACKEND:-codex}"
 CODEX_MODEL="${CODEX_MODEL:-gpt-6.1-sol}"
@@ -320,7 +322,7 @@ run_claude() { # run_claude <persona> <dir> <prompt-file>
 # Start outside the untrusted checkout so its .codex/config.toml cannot load.
 # Commands may read context, but the OS sandbox blocks writes and networking.
 # Keep this invocation shared with verify_isolation.sh.
-run_codex() { # run_codex <persona> <dir> <prompt-file>
+run_codex_once() { # run_codex_once <persona> <dir> <prompt-file>; 75 = hardware-key refusal
   local persona="$1" dir="$2" prompt="$3" runtime instructions prc
   dir=$(cd "$dir" && pwd) || return 1
   prompt=$(cd "$(dirname "$prompt")" && pwd)/$(basename "$prompt") || return 1
@@ -355,9 +357,28 @@ run_codex() { # run_codex <persona> <dir> <prompt-file>
     echo "--- $persona: Codex failed or returned no final message ---" >&2
     tail -20 "$runtime/stderr" >&2
     prc=1
+    # OpenAI drops a response at random with this error although the login is
+    # valid (openai/codex#59048), so run_codex may ask again.
+    grep -q '^ERROR: .*not authenticated with one of your authorized hardware keys' \
+      < <(tail -20 "$runtime/stderr") && prc=75
   fi
   rm -rf "$runtime"
   return "$prc"
+}
+
+# One refused response must not discard a review's finished passes: ask again
+# for this pass only, same model and access, three attempts in all. Every other
+# failure, and a third refusal, fails the pass, so the review ends without a verdict.
+run_codex() { # run_codex <persona> <dir> <prompt-file>
+  local attempt prc
+  for attempt in 1 2 3; do
+    run_codex_once "$@"
+    prc=$?
+    [[ $prc -eq 75 ]] || return "$prc"
+    echo "--- $1: hardware-key refusal, attempt $attempt of 3 ---" >&2
+    [[ $attempt -eq 3 ]] || sleep "$((attempt * CODEX_REFUSAL_WAIT))"
+  done
+  return 1
 }
 
 run_persona() { # run_persona <persona> <dir> <prompt-file>
