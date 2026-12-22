@@ -108,10 +108,31 @@ unless `DASHBOARD_BIND` names another address; point that at a trusted network.
 It follows the system's light or dark theme. The button at the top right
 switches between them, and the choice is remembered in that browser.
 
-After the security persona runs on a pull request, the reviewer hands pr-agent a
-two-commit copy of the change over a shared volume and posts what comes back as
-one more comment, marked advisory. It never gates, is refreshed only when the
-head changes, and a failure is retried the next time the security persona runs.
+Beside the security persona, the reviewer hands pr-agent a two-commit copy of the
+change over a shared volume and posts what comes back as one more comment (the
+Guide), marked advisory. It never gates and is refreshed only when the head
+changes. When the security review is already current or carried forward, or the
+host runs no personas, a scan still brings a missing or outdated Guide up to date.
+
+A Guide that fails counts as failed in the scan's tally, and the scan exits
+non-zero like for any other failure. That pull request then goes to the end of
+the next scans, and the Guide is not tried again at the same head for
+`GUIDE_RETRY_SECONDS`, twice as long after each further failure up to
+`GUIDE_RETRY_MAX_SECONDS`. Such a scan logs when the next try is and counts the
+pull request as paused. A new head, or a Guide that succeeds, clears this.
+Security reviews are never paused.
+
+pr-agent takes one job at a time and asks its model a second time when a call
+times out, so these limits have to fit inside each other:
+
+| Variable | Container | Default | Limits |
+| --- | --- | --- | --- |
+| `CONFIG__AI_TIMEOUT` | `pr-agent` | 300 | One model call |
+| `PR_AGENT_RUN_TIMEOUT` | `pr-agent` | 660 | One whole job: more than two model calls |
+| `PR_AGENT_TIMEOUT` | `reviewer` | 720 | The reviewer's wait for a job, not counting time pr-agent spends on other jobs: more than `PR_AGENT_RUN_TIMEOUT` |
+
+pr-agent logs a warning when the first two do not fit. Set all three in `.env`.
+
 Public repositories get it only with `PR_AGENT_PUBLIC=1`: unlike the security
 persona, pr-agent's findings are published in full. Its security section is
 switched off either way.
@@ -132,6 +153,9 @@ gateway key is in the environment of the model CLIs and is not hidden from them.
 | `REVIEW_BOT_LOGINS` | empty | Comma-separated bot logins whose PRs are reviewed anyway, such as your own GitHub App (`my-app` matches `my-app[bot]` and `app/my-app`); other bots stay skipped. `REVIEW_BOT_PRS=1` reviews every bot |
 | `MAX_PRS_PER_TICK` | 5 | Pull requests reviewed per tick; up-to-date and settling ones do not count, and only PRs that need a review are deferred; `--all` lifts the cap for one run |
 | `REVIEW_JOBS` | 3 | Reviews run at once |
+| `PRIORITY_FILE` | `~/.config/pr-reviewer/priority-prs`; `./state/priority-prs` in Docker | Pull requests to review first, in this order, one `owner/repo#number` per line; read at every scan. `#` starts a comment line. Without the file, or with an empty one, the newest come first. Lines that name no pull request in the scan are ignored and logged together in one line. A pull request whose Guide failed at its current head stays last even when listed |
+| `GUIDE_RETRY_SECONDS` | 600 | Pause before a failed Guide is tried again at the same head; doubles with each further failure |
+| `GUIDE_RETRY_MAX_SECONDS` | 7200 | Longest such pause |
 | `SETTLE_SECONDS` | 300 | Quiet time after the last push, comment, or review before a pull request is reviewed |
 | `GH_PAUSE` | 60 | Base pause in seconds before retrying a rate-limited GitHub call (×attempt, up to five attempts; waits for the reset when the hourly quota is spent) |
 | `MAX_DIFF_BYTES` | 180000 | Diff budget per review pass in bytes, filled whole files at a time with source first. Source that does not fit is reviewed from its own patches in extra passes; the comment lists every file left out of the first pass |

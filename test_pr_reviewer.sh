@@ -212,6 +212,8 @@ mkdir -p "$STUB/bin"
 # pr-reviewer.sh derives SECURITY_REPORT_DIR from XDG_STATE_HOME at source time;
 # pin it under $STUB so the security-report tests never touch the real machine.
 export XDG_STATE_HOME="$STUB/xdg-state"
+# Not the operator's own list.
+export PRIORITY_FILE="$STUB/priority-prs"
 # The operator's own shell exports these. Cleared so no test reaches the real
 # board; the hand-off tests below set them to a stub explicitly.
 HANDOFF_URL="" HANDOFF_TOKEN=""  # as pr-reviewer.sh defines them when unconfigured
@@ -916,6 +918,8 @@ cat >"$STUB/bin/gh" <<'STUBEOF'
 echo "$*" >>"$STUB_GH_LOG"
 case "$1 $2" in
   "pr view")
+    [[ -n ${STUB_VIEW_FAIL:-} ]] && exit 1
+    [[ $* == *'--jq .headRefOid' ]] && { echo "$STUB_HEAD_SHA"; exit 0; }
     printf '%s|%s|%s\n' "$STUB_HEAD_SHA" "${STUB_UPDATED:-}" "${STUB_BASE_SHA:-base123}" ;;
   "repo view") echo "$STUB_REPO_JSON" ;;
   # The three reply endpoints answer separately: a stub that returned the same
@@ -1265,10 +1269,170 @@ PR_AGENT_JOBS="$STUB" PR_AGENT_PUBLIC=1 rc "a review with an advisory succeeds" 
 [[ -e $STUB/adv.beside ]] || fail "the advisory starts before the security review ends"
 [[ -e $STUB/adv.finished ]] || fail "the review waits for an advisory that ran beside it"
 advise_pr_agent() { return 1; }
-PR_AGENT_JOBS="$STUB" PR_AGENT_PUBLIC=1 rc "a failed advisory does not fail the review" 0 review_pr yoshi/alpha 1 yoshi
+PR_AGENT_JOBS="$STUB" PR_AGENT_PUBLIC=1 rc "a failed advisory is told apart from a failed review" 5 review_pr yoshi/alpha 1 yoshi
 eval "$(declare -f real_run_persona | sed '1s/real_//')"
 eval "$(declare -f real_advise_pr_agent | sed '1s/real_//')"
 unset STUB_FILES_FILE
+
+# --- the Guide on its own: catching up, pausing after a failure, and the tally ---
+export GUIDE_LOG="$STUB/guide.log"; : >"$GUIDE_LOG"
+eval 'advise_pr_agent() { echo "$1#$2 $3" >>"$GUIDE_LOG"; [[ -z ${STUB_GUIDE_FAIL:-} ]]; }'
+guide_calls() { grep -c '' "$GUIDE_LOG"; }
+guide_aged() { # guide_aged <failures> <seconds-ago>: a record for STUB_HEAD_SHA on yoshi/alpha#1
+  mkdir -p "$XDG_STATE_HOME/pr-reviewer-guide-retry"
+  echo "$STUB_HEAD_SHA $1 $(($(date +%s) - $2))" >"$(guide_retry_file yoshi/alpha 1)"
+}
+guide_pr() { review_pr yoshi/alpha 1 yoshi "$@" 2>"$STUB/guide.err" >/dev/null; }
+rm -f "$(guide_retry_file yoshi/alpha 1)"
+SAVED_HEAD=$STUB_HEAD_SHA SAVED_COMMENTS=$STUB_COMMENTS_FILE SAVED_REPO=$STUB_REPO_JSON SAVED_DRY=${DRY_RUN-}
+SAVED_ORDER=("${PERSONA_ORDER[@]}")
+export STUB_HEAD_SHA=guidesha1 STUB_REPO_JSON='{"isPrivate":true}' STUB_COMMENTS_FILE="$STUB/comments-empty.json" DRY_RUN=1
+PR_AGENT_JOBS="$STUB/gjobs"; mkdir -p "$PR_AGENT_JOBS"
+
+PERSONA_ORDER=()
+rc "Guide only: a head without a Guide is due" 4 guide_pr check
+eq "a check never runs the Guide" 0 "$(guide_calls)"
+STUB_UPDATED=$(jq -rn 'now - 60 | todate') rc "Guide only: a busy PR settles first" 3 guide_pr
+contains "and says so" "$(cat "$STUB/guide.err")" 'wait    yoshi/alpha#1'
+rc "Guide only: a posted Guide counts as reviewed" 0 guide_pr
+eq "the Guide ran for the current head" 'yoshi/alpha#1 guidesha1' "$(cat "$GUIDE_LOG")"
+echo '[{"user":{"login":"yoshi"},"url":"u","updated_at":"2026-09-01T00:00:00Z","body":"<!-- pr-reviewer advisory=pr-agent head=guidesha1 -->\nold"}]' >"$STUB/comments-guide.json"
+STUB_COMMENTS_FILE="$STUB/comments-guide.json" rc "a Guide at this head is up to date" 2 guide_pr
+STUB_HEAD_SHA=guidesha2 STUB_COMMENTS_FILE="$STUB/comments-guide.json" rc "a Guide for an older head is due" 4 guide_pr check
+STUB_REPO_JSON='{"isPrivate":false}' rc "a public repository needs PR_AGENT_PUBLIC" 2 guide_pr
+PR_AGENT_JOBS='' rc "without pr-agent nothing is due" 2 guide_pr
+
+: >"$GUIDE_LOG"
+STUB_GUIDE_FAIL=1 rc "a failed Guide is reported as such" 5 guide_pr
+rc "the same head then pauses" 6 guide_pr
+rc "in the check too, so it takes no slot" 6 guide_pr check
+eq "a paused Guide is not run" 1 "$(guide_calls)"
+STATUS_DIR="$STUB/none" rc "a feed that cannot be written does not end the pause" 6 guide_pr check
+contains "a pause is never silent" "$(cat "$STUB/guide.err")" 'pr-agent: failed 1x at guidesha; next try in '
+STUB_HEAD_SHA=guidesha2 rc "a new head is due at once" 4 guide_pr check
+guide_aged 1 590; rc "the first pause lasts GUIDE_RETRY_SECONDS" 6 guide_pr check
+guide_aged 1 601; rc "and then the Guide is due again" 4 guide_pr check
+STUB_GUIDE_FAIL=1 rc "a second failure" 5 guide_pr
+eq "failures at one head add up" 'guidesha1 2' "$(guide_retry_read yoshi/alpha 1 | cut -d' ' -f1,2)"
+guide_aged 2 1190; rc "the second pause is twice as long" 6 guide_pr check
+guide_aged 2 1201; rc "and ends" 4 guide_pr check
+guide_aged 3 2390; rc "the third pause doubles again" 6 guide_pr check
+guide_aged 900 7190; rc "a pause stops growing at the maximum" 6 guide_pr check
+guide_aged 900 7201; rc "so the Guide is always tried again" 4 guide_pr check
+guide_aged 1 -5000; rc "a record from the future does not pause" 4 guide_pr check
+echo 'guidesha1 x; 9' >"$(guide_retry_file yoshi/alpha 1)"
+rc "an unreadable record does not pause" 4 guide_pr check
+guide_aged 3 9000
+STUB_HEAD_SHA=guidesha2 STUB_GUIDE_FAIL=1 rc "a failure at a new head" 5 guide_pr
+eq "starts counting afresh" 'guidesha2 1' "$(guide_retry_read yoshi/alpha 1 | cut -d' ' -f1,2)"
+guide_aged 3 9000
+rc "a success after failures" 0 guide_pr
+rc "clears the record" 1 guide_retry_read yoshi/alpha 1
+
+# The same with the security persona on this host.
+PERSONA_ORDER=("${SAVED_ORDER[@]}")
+jq -n --arg s "$(render_comment security "$CLAUDE_MODEL" guidesha1 "$NO_REPLIES" cleared 'Sec ok.' "$FP1")" \
+  '[{user:{login:"yoshi"}, url:"https://api/comments/10", updated_at:"2026-08-26T09:00:00Z", body:$s}]' >"$STUB/comments-secok.json"
+export STUB_COMMENTS_FILE="$STUB/comments-secok.json"
+: >"$STUB_CLAUDE_LOG"; : >"$GUIDE_LOG"
+PR_AGENT_JOBS='' rc "a current security review without pr-agent is up to date, as before" 2 guide_pr
+rc "a current security review with a missing Guide is due" 4 guide_pr check
+STUB_GUIDE_FAIL=1 rc "a Guide that fails beside a current review is failed" 5 guide_pr
+rc "and pauses" 6 guide_pr check
+rm -f "$(guide_retry_file yoshi/alpha 1)"
+STUB_HEAD_SHA=guidesha3 STUB_FILES_FILE="$STUB/files1.tsv" rc "a carried review with a missing Guide is due" 4 guide_pr check
+STUB_HEAD_SHA=guidesha3 STUB_FILES_FILE="$STUB/files1.tsv" STUB_GUIDE_FAIL=1 rc "a Guide that fails on a carried review is failed" 5 guide_pr
+STUB_HEAD_SHA=guidesha3 STUB_FILES_FILE="$STUB/files1.tsv" rc "a carried review with a paused Guide" 6 guide_pr check
+eq "none of this reviews again" '' "$(cat "$STUB_CLAUDE_LOG")"
+export STUB_COMMENTS_FILE="$STUB/comments-empty.json"
+: >"$GUIDE_LOG"
+guide_aged 1 10
+rc "a security review runs while the Guide is paused" 0 guide_pr
+contains "with its model" "$(cat "$STUB_CLAUDE_LOG")" 'security-audit'
+eq "and without the Guide" 0 "$(guide_calls)"
+rm -f "$(guide_retry_file yoshi/alpha 1)"
+STUB_GUIDE_FAIL=1 rc "a Guide that fails beside a new review is failed" 5 guide_pr
+contains "after the review was finished" "$(cat "$STUB/guide.err")" 'security: open after'
+cp "$STUB/bin/claude" "$STUB/claude.saved"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$STUB/bin/claude"
+rm -f "$(guide_retry_file yoshi/alpha 1)"
+STUB_GUIDE_FAIL=1 rc "a failed security review stays the failure to report" 1 guide_pr
+mv "$STUB/claude.saved" "$STUB/bin/claude"
+rm -f "$(guide_retry_file yoshi/alpha 1)"
+
+# --- review order: priority list, as discovered, failed Guides last ---
+QUEUE=$'yoshi/beta\t2\tt\tBeta\nyoshi/alpha\t1\tt\tAlpha "x"\\\norgone/Gamma\t3\tt\tGamma\nyoshi/delta\t4\tt\tDelta'
+ordered() { order_prs "$QUEUE" 2>"$STUB/order.err" | cut -f1,2 | tr '\t\n' '# ' | sed 's/ $//'; }
+rm -f "$PRIORITY_FILE"
+eq "no priority list and no failures: the lines are unchanged" "$QUEUE" "$(order_prs "$QUEUE" 2>&1)"
+: >"$PRIORITY_FILE"
+eq "an empty priority list changes nothing" "$QUEUE" "$(order_prs "$QUEUE" 2>&1)"
+eq "an empty scan stays empty" '' "$(order_prs '' 2>&1)"
+printf '# first these\n\norgone/gamma#3\r\n  yoshi/ALPHA#1  \norgone/gamma#3' >"$PRIORITY_FILE"
+eq "listed PRs come first, in the list's order, once" 'orgone/Gamma#3 yoshi/alpha#1 yoshi/beta#2 yoshi/delta#4' "$(ordered)"
+eq "a clean list logs nothing" '' "$(cat "$STUB/order.err")"
+printf 'yoshi/gone#9\nyoshi/delta#4\nnot a pr\n@\n\033[31mred#1\nyoshi/alpha#1' >"$PRIORITY_FILE"
+eq "unknown lines are ignored" 'yoshi/delta#4 yoshi/alpha#1 yoshi/beta#2 orgone/Gamma#3' "$(ordered)"
+eq "with one log line" 1 "$(lines_of "$(cat "$STUB/order.err")")"
+contains "that counts and names them" "$(cat "$STUB/order.err")" 'ignored 4 line(s) that name no pull request in this scan: yoshi/gone#9 notapr'
+lacks "without control characters" "$(cat "$STUB/order.err")" $'\033'
+rm -f "$PRIORITY_FILE"
+
+guide_aged 1 10
+eq "a PR whose Guide failed at this head goes last" 'yoshi/beta#2 orgone/Gamma#3 yoshi/delta#4 yoshi/alpha#1' "$(ordered)"
+guide_aged 1 90000
+eq "also when its pause is over" 'yoshi/beta#2 orgone/Gamma#3 yoshi/delta#4 yoshi/alpha#1' "$(ordered)"
+printf 'yoshi/alpha#1\nyoshi/delta#4\n' >"$PRIORITY_FILE"
+eq "even when it is on the priority list" 'yoshi/delta#4 yoshi/beta#2 orgone/Gamma#3 yoshi/alpha#1' "$(ordered)"
+rm -f "$PRIORITY_FILE"
+eq "it stays last when its head cannot be read" 'yoshi/beta#2 orgone/Gamma#3 yoshi/delta#4 yoshi/alpha#1' "$(export STUB_VIEW_FAIL=1; ordered)"
+: >"$STUB_GH_LOG"
+eq "without pr-agent an old record changes nothing" "$QUEUE" "$(PR_AGENT_JOBS='' order_prs "$QUEUE" 2>&1)"
+eq "and costs no request" '' "$(cat "$STUB_GH_LOG")"
+ordered >/dev/null
+eq "only a PR with a failure costs a head lookup" 1 "$(grep -c '^pr view' "$STUB_GH_LOG")"
+eq "a new head puts it back" 'yoshi/beta#2 yoshi/alpha#1 orgone/Gamma#3 yoshi/delta#4' "$(STUB_HEAD_SHA=guidesha9 ordered)"
+rc "and clears the record" 1 guide_retry_read yoshi/alpha 1
+
+# --- a whole scan: order, pause and tally together ---
+SAVED_CAP=$MAX_PRS_PER_TICK
+PERSONA_ORDER=() MAX_PRS_PER_TICK=10
+export STUB_HEAD_SHA=guidesha1
+# yoshi/alpha#1 always times out; the others work.
+eval 'advise_pr_agent() { echo "$1#$2" >>"$GUIDE_LOG"; [[ $1 != yoshi/alpha ]]; }'
+QUEUE=$'yoshi/alpha\t1\tt\tAlpha\nyoshi/beta\t2\tt\tBeta\norgone/gamma\t3\tt\tGamma'
+scan() { : >"$GUIDE_LOG"; SCANLOG=$(REVIEW_JOBS=1 review_queue yoshi "$QUEUE" 2>&1); SCANRC=$?; GUIDES=$(tr '\n' ' ' <"$GUIDE_LOG"); }
+scan
+contains "a failed Guide counts as failed" "$SCANLOG" '2 reviewed · 0 up to date · 0 deferred · 1 failed'
+contains "and names its PR" "$SCANLOG" 'yoshi/alpha#1                                pr-agent: advisory failed'
+eq "and the scan reports it" 1 "$SCANRC"
+scan
+eq "the next scan runs the others and skips the paused one" 'yoshi/beta#2 orgone/gamma#3 ' "$GUIDES"
+contains "the tally shows the pause" "$SCANLOG" '2 reviewed · 0 up to date · 1 paused · 0 deferred · 0 failed'
+eq "a paused PR is not a failure" 0 "$SCANRC"
+guide_aged 1 700; scan
+eq "after the pause it runs, behind the others" 'yoshi/beta#2 orgone/gamma#3 yoshi/alpha#1 ' "$GUIDES"
+guide_aged 2 9000; MAX_PRS_PER_TICK=2; scan
+eq "it never takes a slot from another PR" 'yoshi/beta#2 orgone/gamma#3 ' "$GUIDES"
+contains "and is then deferred, not dropped" "$SCANLOG" 'defer   yoshi/alpha#1'
+echo 'orgone/gamma#3' >"$PRIORITY_FILE"; scan
+eq "a listed PR is the first to run" 'orgone/gamma#3 yoshi/beta#2 ' "$GUIDES"
+rm -rf "$PRIORITY_FILE" "$XDG_STATE_HOME/pr-reviewer-guide-retry"
+
+# A failed Guide must not mark a finished security review as failed on the dashboard.
+STATUS_DIR="$STUB/gstatus"; mkdir -p "$STATUS_DIR"; MAX_PRS_PER_TICK=10; scan
+eq "the feed shows the PR as paused" pause "$(jq -r 'select(.pr == "yoshi/alpha#1").a' "$STATUS_DIR/events.jsonl" | tail -1)"
+lacks "and not as FAILED" "$(cat "$STATUS_DIR/events.jsonl")" '"FAILED"'
+STATUS_DIR=""
+
+guide_aged 1 10
+touch -t 202001010000 "$(guide_retry_file yoshi/alpha 1)"
+WORK_DIR="$STUB/none/pr-reviewer" reap_stale_checkouts
+rc "old retry records are removed" 1 guide_retry_read yoshi/alpha 1
+
+PERSONA_ORDER=("${SAVED_ORDER[@]}") MAX_PRS_PER_TICK=$SAVED_CAP PR_AGENT_JOBS="" DRY_RUN=$SAVED_DRY
+export STUB_HEAD_SHA=$SAVED_HEAD STUB_COMMENTS_FILE=$SAVED_COMMENTS STUB_REPO_JSON=$SAVED_REPO
+eval "$(declare -f real_advise_pr_agent | sed '1s/real_//')"
 
 # --- Test C: public repo with the board configured; the full finding goes to
 # the board and the comment links there instead of naming a local path ---
@@ -1562,6 +1726,23 @@ eq "no answer from pr-agent fails the advisory" 1 $?
 case "$(cat "$STUB_GH_LOG")" in *--method*) fail "a missing review must not post" ;; esac
 eq "a failed advisory removes its job" '' "$(ls "$PR_AGENT_JOBS")"
 
+# --- waiting for pr-agent: only this job's own time counts ---
+mkdir -p "$PR_AGENT_JOBS/job.other"; touch "$PR_AGENT_JOBS/job.other/started"
+rc "a job waits behind the one that is running" 0 guide_queued "$PR_AGENT_JOBS/job.mine"
+mkdir -p "$PR_AGENT_JOBS/job.mine"; touch "$PR_AGENT_JOBS/job.mine/started"
+rc "a started job no longer waits" 1 guide_queued "$PR_AGENT_JOBS/job.mine"
+rm -rf "$PR_AGENT_JOBS/job.mine"; touch "$PR_AGENT_JOBS/job.other/done"
+rc "a finished job holds nobody up" 1 guide_queued "$PR_AGENT_JOBS/job.mine"
+rm "$PR_AGENT_JOBS/job.other/done"
+# Each stubbed 5s step is logged; the other job ends in the third.
+eval 'sleep() { echo x >>"$STUB/steps"; [[ $(grep -c "" "$STUB/steps") -lt 3 ]] || touch "$PR_AGENT_JOBS/job.other/done"; }'
+: >"$STUB/steps"
+STUB_NO_WORKER=1 PR_AGENT_TIMEOUT=10 advise_pr_agent yoshi/alpha 7 head999 base123 '[]' yoshi 2>/dev/null
+eq "a job that never answers still fails" 1 $?
+eq "time behind another job does not count, its own does" 4 "$(lines_of "$(cat "$STUB/steps")")"
+unset -f sleep
+rm -rf "$PR_AGENT_JOBS/job.other"
+
 mkdir -p "$PR_AGENT_JOBS/job.stale"
 reap_stale_checkouts
 eq "stale pr-agent jobs are reaped" '' "$(ls "$PR_AGENT_JOBS")"
@@ -1599,6 +1780,37 @@ PR_AGENT_JOBS="$STUB/wjobs" ./pr-agent-worker.sh
 eq "worker reviews a ready job" 'review of repo' "$(cat "$STUB/wjobs/job.a/review.md")"
 eq "worker runs each job once, and only ready ones" 1 "$(lines_of "$(cat "$STUB_PY_LOG")")"
 [[ -e $STUB/wjobs/job.a/done && ! -e $STUB/wjobs/job.b/done ]] || fail "worker marks only the finished job done"
+[[ -e $STUB/wjobs/job.a/started && ! -e $STUB/wjobs/job.b/started ]] || fail "worker marks the job it takes as started"
+
+# The oldest ready job goes first, whatever its random name.
+cat >"$STUB/bin/python" <<'STUBEOF'
+#!/usr/bin/env bash
+basename "$(dirname "$PWD")" >>"$STUB_PY_LOG"
+STUBEOF
+: >"$STUB_PY_LOG"
+mkdir -p "$STUB/ojobs/job.a/repo" "$STUB/ojobs/job.b/repo" "$STUB/ojobs/job.c/repo"
+touch -t 202001010003 "$STUB/ojobs/job.a/ready"
+touch -t 202001010001 "$STUB/ojobs/job.b/ready"
+touch -t 202001010002 "$STUB/ojobs/job.c/ready"
+WORKERLOG=$(PR_AGENT_JOBS="$STUB/ojobs" CONFIG__AI_TIMEOUT=300 ./pr-agent-worker.sh 2>&1)
+eq "the worker takes jobs in the order they became ready" 'job.b job.c job.a' "$(paste -sd' ' "$STUB_PY_LOG")"
+eq "limits that fit are not mentioned" '' "$WORKERLOG"
+rm "$STUB"/ojobs/job.*/done
+contains "a job limit without room for a retry is" \
+  "$(PR_AGENT_JOBS="$STUB/ojobs" CONFIG__AI_TIMEOUT=300 PR_AGENT_RUN_TIMEOUT=540 ./pr-agent-worker.sh 2>&1)" 'leaves no room for a retry'
+eq "an empty job directory is fine" '' "$(PR_AGENT_JOBS="$STUB/none" ./pr-agent-worker.sh 2>&1)"
+
+# The shipped limits fit inside each other: two model calls, the job, the wait.
+default_of() { grep -hoE "$1:-[0-9]+" "$2" | head -1 | grep -oE '[0-9]+$'; }
+AI_LIMIT=$(default_of CONFIG__AI_TIMEOUT compose.yaml)
+RUN_LIMIT=$(default_of PR_AGENT_RUN_TIMEOUT compose.yaml)
+WAIT_LIMIT=$(default_of PR_AGENT_TIMEOUT compose.yaml)
+[[ $((2 * AI_LIMIT)) -lt $RUN_LIMIT && $RUN_LIMIT -lt $WAIT_LIMIT ]] ||
+  fail "timeouts must nest (2 x $AI_LIMIT < $RUN_LIMIT < $WAIT_LIMIT)"
+eq "the worker's own default matches compose.yaml" "$RUN_LIMIT" "$(default_of PR_AGENT_RUN_TIMEOUT pr-agent-worker.sh)"
+eq "the reviewer's own default matches compose.yaml" "$WAIT_LIMIT" "$(default_of PR_AGENT_TIMEOUT pr-reviewer.sh)"
+eq ".env.example matches compose.yaml" "$AI_LIMIT $RUN_LIMIT $WAIT_LIMIT" \
+  "$(sed -nE 's/^(CONFIG__AI_TIMEOUT|PR_AGENT_RUN_TIMEOUT|PR_AGENT_TIMEOUT)=//p' .env.example | paste -sd' ')"
 
 # --- status feed for the dashboard ---
 STATUS_DIR="$STUB/status"; mkdir -p "$STATUS_DIR"
