@@ -67,7 +67,10 @@ DRY_RUN=1 ./pr-reviewer.sh
 ```
 
 `install.sh` enables a systemd user timer that runs a tick every five minutes.
-Run one on demand with `systemctl --user start pr-reviewer.service`, or review
+It stops before installing anything if `pr-reviewer-security.service` is present
+or its status cannot be checked. Where that service is installed, use it instead
+of starting a second reviewer. Otherwise, run a tick on demand with
+`systemctl --user start pr-reviewer.service`, or review
 every PR that needs it in one go, ignoring `MAX_PRS_PER_TICK`, with
 `./pr-reviewer.sh --all`. Read the logs with `journalctl --user -u pr-reviewer.service`.
 
