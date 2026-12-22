@@ -61,7 +61,16 @@ fi
 # Set to a directory shared with the pr-agent container to add its advisory comment.
 PR_AGENT_JOBS="${PR_AGENT_JOBS:-}"
 PR_AGENT_MODEL="${PR_AGENT_MODEL:-claude-sonnet-5-5}"
-PR_AGENT_TIMEOUT="${PR_AGENT_TIMEOUT:-600}"
+# Longest wait for one pr-agent job, not counting time its container spends on
+# other jobs. Keep it above that container's PR_AGENT_RUN_TIMEOUT.
+PR_AGENT_TIMEOUT="${PR_AGENT_TIMEOUT:-720}"
+# A Guide (pr-agent advisory) that failed at a head pauses this long there,
+# doubling with each further failure up to the maximum.
+GUIDE_RETRY_SECONDS="${GUIDE_RETRY_SECONDS:-600}"
+GUIDE_RETRY_MAX_SECONDS="${GUIDE_RETRY_MAX_SECONDS:-7200}"
+
+# Pull requests to review first, one owner/repo#number per line, read at each scan.
+PRIORITY_FILE="${PRIORITY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/pr-reviewer/priority-prs}"
 
 # A rate-limited call (primary, secondary, or search) pauses and retries rather
 # than dropping a review. Output is buffered so a retried --paginate never
@@ -206,6 +215,8 @@ quarantine_instructions() { # quarantine_instructions <dir>
 # Leftovers from a run that was killed before its trap fired.
 reap_stale_checkouts() {
   [[ -n $PR_AGENT_JOBS ]] && rm -rf "$PR_AGENT_JOBS"/job.* 2>/dev/null
+  # Retry records of pull requests closed since.
+  find "${XDG_STATE_HOME:-$HOME/.local/state}/pr-reviewer-guide-retry" -type f -mtime +7 -delete 2>/dev/null
   [[ -d $WORK_DIR ]] || return 0
   if [[ $(basename "$WORK_DIR") != pr-reviewer ]]; then
     echo "ERROR: refusing to reap $WORK_DIR (basename must be pr-reviewer)" >&2
@@ -606,6 +617,107 @@ deliver_full_finding() { # deliver_full_finding <repo> <number> <head> <verdict>
   return 1
 }
 
+# When to try a failed Guide again: "<head> <failures> <epoch of the last one>",
+# one file per pull request. Retry timing only; GitHub stays the record of reviews.
+guide_retry_file() { # guide_retry_file <repo> <number>
+  printf '%s/pr-reviewer-guide-retry/%s,%s' "${XDG_STATE_HOME:-$HOME/.local/state}" "${1/\//,}" "$2"
+}
+
+guide_retry_read() { # guide_retry_read <repo> <number>; prints the record, 1 when there is none
+  local record
+  record=$(cat "$(guide_retry_file "$1" "$2")" 2>/dev/null) || return 1
+  [[ $record =~ ^[^\ ]+\ [1-9][0-9]{0,5}\ [1-9][0-9]{0,11}$ ]] || return 1
+  printf '%s\n' "$record"
+}
+
+guide_retry_note() { # guide_retry_note <repo> <number> <head-sha>; counts one more failure at this head
+  local file dir head="" count=0 _ tmp
+  file=$(guide_retry_file "$1" "$2"); dir=${file%/*}
+  read -r head count _ <<<"$(guide_retry_read "$1" "$2")"
+  [[ $head == "$3" ]] || count=0
+  mkdir -p "$dir" && tmp=$(mktemp "$dir/.tmp.XXXXXX") || return 1
+  printf '%s %s %s\n' "$3" "$((count + 1))" "$(date +%s)" >"$tmp" && mv "$tmp" "$file" && return 0
+  rm -f "$tmp"
+  return 1
+}
+
+# True, with one log line, while the Guide waits after failing at this head.
+guide_paused() { # guide_paused <repo> <number> <head-sha>
+  local head count last now i pause=$GUIDE_RETRY_SECONDS
+  read -r head count last <<<"$(guide_retry_read "$1" "$2")"
+  [[ -n $head && $head == "$3" ]] || return 1
+  for ((i = 1; i < count && pause < GUIDE_RETRY_MAX_SECONDS; i++)); do pause=$((pause * 2)); done
+  [[ $pause -gt $GUIDE_RETRY_MAX_SECONDS ]] && pause=$GUIDE_RETRY_MAX_SECONDS
+  now=$(date +%s)
+  # A record from the future means the clock moved; do not wait for it.
+  [[ $last -le $now && $((now - last)) -lt $pause ]] || return 1
+  log_pr pause "$1#$2" "pr-agent: failed ${count}x at ${3:0:8}; next try in $((last + pause - now))s"
+  return 0
+}
+
+# True while the Guide's last attempt at the current head failed. A new head
+# drops the record; when the head cannot be read, the pull request stays last.
+guide_failing() { # guide_failing <repo> <number>
+  local record head
+  [[ -n $PR_AGENT_JOBS ]] && record=$(guide_retry_read "$1" "$2") || return 1
+  head=$(gh pr view --repo "$1" "$2" --json headRefOid --jq .headRefOid </dev/null) || return 0
+  [[ -z $head || $head == "${record%% *}" ]] && return 0
+  rm -f "$(guide_retry_file "$1" "$2")"
+  return 1
+}
+
+# True when pr-agent runs for this repo and its advisory does not name this head.
+# Public repositories are opt-in: its comment is published unredacted.
+advisory_stale() { # advisory_stale <head-sha> <comments-json> <runner>
+  [[ -n $PR_AGENT_JOBS && ( $IS_PUBLIC == 0 || -n ${PR_AGENT_PUBLIC:-} ) ]] || return 1
+  local pc
+  pc=$(jq -c --arg me "$3" 'first(.[] | select(.user.login == $me and
+    (.body | startswith("<!-- pr-reviewer advisory=pr-agent ")))) // empty' <<<"$2")
+  [[ $(state_field "$(jq -r '.body // ""' <<<"${pc:-null}")" head) != "$1" ]]
+}
+
+run_guide() { # run_guide <repo> <number> <head-sha> <base-sha> <comments-json> <runner>
+  local t0=$SECONDS
+  if advise_pr_agent "$@"; then
+    rm -f "$(guide_retry_file "$1" "$2")"
+    log_pr '' "$1#$2" "pr-agent: advisory current after $((SECONDS - t0))s"
+    return 0
+  fi
+  log_pr '' "$1#$2" 'pr-agent: advisory failed (not a gate)'
+  guide_retry_note "$1" "$2" "$3" ||
+    echo "WARNING $1#$2: could not record the failed advisory; it is retried without a pause" >&2
+  return 1
+}
+
+# The Guide for a pull request whose personas have nothing to review: already
+# reviewed, carried forward, or no personas on this host. Returns what review_pr
+# returns: 0 reviewed, 2 nothing to do, 3 settling, 4 due (check), 5 failed, 6 paused.
+guide_alone() { # guide_alone <repo> <number> <head-sha> <base-sha> <comments-json> <runner> <updated> <mode>
+  local age
+  advisory_stale "$3" "$5" "$6" || return 2
+  guide_paused "$1" "$2" "$3" && return 6
+  # With no personas here, nothing else makes a busy PR settle first.
+  if [[ ${#PERSONA_ORDER[@]} -eq 0 ]]; then
+    age=$(seconds_since "$7" "$(date +%s)")
+    if [[ -n $age && $age -lt $SETTLE_SECONDS ]]; then
+      log_pr wait "$1#$2" "changed ${age}s ago; reviewing after ${SETTLE_SECONDS}s quiet"
+      return 3
+    fi
+  fi
+  [[ $8 == check ]] && return 4
+  run_guide "${@:1:6}" || return 5
+}
+
+# True while pr-agent, which takes one job at a time, is on another job.
+guide_queued() { # guide_queued <job-dir>
+  local started
+  [[ -e $1/started ]] && return 1
+  for started in "$PR_AGENT_JOBS"/job.*/started; do
+    [[ -e $started && ! -e ${started%/started}/done ]] && return 0
+  done
+  return 1
+}
+
 # pr-agent gives a second, general opinion that never gates. It runs in its own
 # container with no GitHub token: it is handed a two-commit repository (merge
 # base, then the pull request's tree) and hands back review.md.
@@ -627,7 +739,8 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
     touch "$job/ready"; then
     until [[ -e $job/done || $waited -ge $PR_AGENT_TIMEOUT ]]; do
       sleep 5
-      waited=$((waited + 5))
+      # A slow job ahead of this one must not use up this one's time.
+      guide_queued "$job" || waited=$((waited + 5))
     done
     if [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 && -s $job/review.md ]] && ! grep -q "Failed to review PR" "$job/review.md"; then
       {
@@ -666,8 +779,6 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
   return "$rc"
 }
 
-# Returns 0 reviewed, 1 failed, 2 up to date, 3 settling, and with "check"
-# 4 needs a review (the check makes no model call).
 # Write fit_diff overflow (stdin) to <dir>/part<N>.<tag>, each within <max> bytes
 # where it can be. Parts break only between files; a file larger than <max>
 # breaks between hunks with its file header repeated, and a hunk larger than
@@ -743,6 +854,9 @@ sync_summary() { # sync_summary <repo> <number> <head> <seen> <summary-comment-j
   log_pr 'done' "$repo#$number" "$cleared/${#PERSONA_ORDER[@]} personas cleared"
 }
 
+# Returns 0 reviewed, 1 failed, 2 up to date, 3 settling, 5 the Guide failed but
+# nothing else did, 6 up to date with the Guide paused, and with "check" 4 needs
+# a review (the check makes no model call).
 review_pr() { # review_pr <repo> <number> <runner-login> [check]
   local repo="$1" number="$2" runner="$3" mode="${4:-}"
   local REVIEW_MODEL="$CODEX_MODEL"
@@ -750,7 +864,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   local head_sha comments threads reviews replies newest dir persona pc body_text
   local -a parts
   local prior url out verdict body stripped report_ref summary truncated="" omitted omitted_source="" incomplete="" extra i k passed changed rc=0 repo_json
-  local t0 meta updated age fp base_sha advisory=""
+  local t0 meta updated age fp base_sha advisory="" guide
   # Fixed once: background reviews share $$, and $BASHPID changes inside $(...).
   local tag=$BASHPID
   local -A VERDICTS=() ST_HEAD=() ST_SEEN=() ST_FP=() BODY=() URL=()
@@ -803,7 +917,9 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   summary=$(persona_comment "$comments" summary "$runner")
   # Return 2, not 0, so the tick can count "nothing to do" apart from "reviewed".
   if [[ ${#pending[@]} -eq 0 ]]; then
-    [[ -n ${VERBOSE:-} ]] && log_pr skip "$repo#$number" \
+    guide_alone "$repo" "$number" "$head_sha" "$base_sha" "$comments" "$runner" "$updated" "$mode"
+    guide=$?
+    [[ $guide -eq 2 && -n ${VERBOSE:-} ]] && log_pr skip "$repo#$number" \
       "up to date — head ${head_sha:0:8} already reviewed, no reply since ${newest:-none}"
     for persona in "${PERSONA_ORDER[@]}"; do
       status_event current "$repo#$number" \
@@ -812,7 +928,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     out=$(mktemp) || return 1
     sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" "$out" || rc=1
     rm -f "$out"
-    [[ $rc -eq 0 ]] && return 2
+    [[ $rc -eq 0 ]] && return "$guide"
     return 1
   fi
 
@@ -848,10 +964,12 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
     status_event current "$repo#$number" "$persona: ${VERDICTS[$persona]:-not yet reviewed} at ${head_sha:0:8}"
   done
   if [[ ${#kept[@]} -eq 0 ]]; then
+    guide_alone "$repo" "$number" "$head_sha" "$base_sha" "$comments" "$runner" "$updated" "$mode"
+    guide=$?
     out=$(mktemp) || return 1
     sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" "$out" || rc=1
     rm -f "$out"
-    [[ $rc -eq 0 ]] && return 2
+    [[ $rc -eq 0 ]] && return "$guide"
     return 1
   fi
   if [[ $mode == check ]]; then
@@ -902,16 +1020,9 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   fi
 
   # pr-agent runs beside the personas so its advice lands with the verdict.
-  # Public repositories are opt-in: its comment is published unredacted.
-  if [[ -n $PR_AGENT_JOBS && ( $IS_PUBLIC == 0 || -n ${PR_AGENT_PUBLIC:-} ) ]]; then
-    (
-      t0=$SECONDS
-      if advise_pr_agent "$repo" "$number" "$head_sha" "$base_sha" "$comments" "$runner"; then
-        log_pr '' "$repo#$number" "pr-agent: advisory current after $((SECONDS - t0))s"
-      else
-        log_pr '' "$repo#$number" 'pr-agent: advisory failed (not a gate)'
-      fi
-    ) &
+  if advisory_stale "$head_sha" "$comments" "$runner" &&
+    ! guide_paused "$repo" "$number" "$head_sha"; then
+    run_guide "$repo" "$number" "$head_sha" "$base_sha" "$comments" "$runner" &
     advisory=$!
   fi
 
@@ -978,7 +1089,8 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   sync_summary "$repo" "$number" "$head_sha" "${newest:-$NO_REPLIES}" "$summary" \
     "$WORK_DIR/body.$tag" || rc=1
 
-  [[ -n $advisory ]] && wait "$advisory"
+  # The personas' own failure is the one to report when both failed.
+  if [[ -n $advisory ]] && ! wait "$advisory" && [[ $rc -eq 0 ]]; then return 5; fi
   return $rc
 }
 
@@ -1035,7 +1147,60 @@ main() {
 }
 
 result_key() { # result_key <review_pr-rc>
-  case $1 in 0) echo reviewed ;; 2) echo current ;; 3) echo settling ;; *) echo failed ;; esac
+  case $1 in 0) echo reviewed ;; 2) echo current ;; 3) echo settling ;; 6) echo paused ;; *) echo failed ;; esac
+}
+
+# A failed Guide has its own log line. FAILED would also mark the persona's
+# finished review as failed on the dashboard, so it shows as paused there.
+log_failed() { # log_failed <review_pr-rc> <repo#number>
+  case $1 in
+    5) status_event pause "$2" 'the Guide failed; it is retried after a pause' ;;
+    *) log_pr FAILED "$2" 'see errors above' ;;
+  esac
+}
+
+# Review order: PRIORITY_FILE first, in its order, then as discovered, and last
+# the pull requests whose Guide failed at their current head, priority or not,
+# so one that always times out cannot hold up the others.
+order_prs() { # order_prs <tsv-of-prs>; prints the same lines
+  local row repo number line key keys=() ignored=0 names=""
+  local -A rows=() last=() placed=()
+  [[ -n $1 ]] || return 0
+  while IFS= read -r row; do
+    IFS=$'\t' read -r repo number _ <<<"$row"
+    [[ -n $repo ]] || continue
+    key="${repo,,}#$number"
+    rows[$key]=$row
+    keys+=("$key")
+    guide_failing "$repo" "$number" && last[$key]=1
+  done <<<"$1"
+
+  if [[ -f $PRIORITY_FILE ]]; then
+    [[ -r $PRIORITY_FILE ]] ||
+      echo "WARNING: cannot read the priority list $PRIORITY_FILE; using the normal order" >&2
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line//[[:space:]]/}
+      [[ -z $line || $line == '#'* ]] && continue
+      key=${line,,}
+      if [[ ! $key =~ ^[a-z0-9._-]+/[a-z0-9._-]+#[0-9]+$ || -z ${rows[$key]:-} ]]; then
+        ignored=$((ignored + 1))
+        names+=" ${line//[^[:alnum:]\/#._-]/?}"
+      elif [[ -z ${last[$key]:-}${placed[$key]:-} ]]; then
+        printf '%s\n' "${rows[$key]}"
+        placed[$key]=1
+      fi
+    done < <(cat "$PRIORITY_FILE" 2>/dev/null)
+    [[ $ignored -gt 0 ]] &&
+      echo "  priority list: ignored $ignored line(s) that name no pull request in this scan:${names:0:200}" >&2
+  fi
+
+  for key in "${keys[@]}"; do
+    [[ -z ${last[$key]:-}${placed[$key]:-} ]] && printf '%s\n' "${rows[$key]}"
+  done
+  for key in "${keys[@]}"; do
+    [[ -n ${last[$key]:-} ]] && printf '%s\n' "${rows[$key]}"
+  done
+  return 0
 }
 
 # The cap lives here, not in discovery. Each PR is first checked in order,
@@ -1043,9 +1208,10 @@ result_key() { # result_key <review_pr-rc>
 # are deferred. Reviews run REVIEW_JOBS at a time.
 review_queue() { # review_queue <runner-login> <tsv-of-prs>
   local runner="$1" prs="$2" repo number prc k pid launched=0 hint="" settling=""
-  local -A n=([reviewed]=0 [current]=0 [settling]=0 [deferred]=0 [failed]=0)
+  local -A n=([reviewed]=0 [current]=0 [settling]=0 [paused]=0 [deferred]=0 [failed]=0)
   # Waited on by PID, oldest first: `wait -n` misses jobs bash already cleaned up.
   local pids=()
+  prs=$(order_prs "$prs")
   [[ -n $prs ]] && while IFS=$'\t' read -r repo number _ _; do
     [[ -n $repo ]] || continue
     # One bad PR must not stop the rest of the tick.
@@ -1054,7 +1220,7 @@ review_queue() { # review_queue <runner-login> <tsv-of-prs>
     if [[ $prc -ne 4 ]]; then
       k=$(result_key "$prc")
       n[$k]=$((n[$k] + 1))
-      [[ $k == failed ]] && log_pr FAILED "$repo#$number" 'see errors above'
+      [[ $k == failed ]] && log_failed "$prc" "$repo#$number"
       continue
     fi
     if [[ -z ${SCAN_ALL:-} && $launched -ge $MAX_PRS_PER_TICK ]]; then
@@ -1068,7 +1234,7 @@ review_queue() { # review_queue <runner-login> <tsv-of-prs>
     (
       review_pr "$repo" "$number" "$runner"
       prc=$?
-      [[ $(result_key "$prc") == failed ]] && log_pr FAILED "$repo#$number" 'see errors above'
+      [[ $(result_key "$prc") == failed ]] && log_failed "$prc" "$repo#$number"
       exit "$prc"
     ) </dev/null &
     pids+=("$!")
@@ -1080,6 +1246,7 @@ review_queue() { # review_queue <runner-login> <tsv-of-prs>
 
   [[ ${n[current]} -gt 0 && -z ${VERBOSE:-} ]] && hint=" (VERBOSE=1 to list)"
   [[ ${n[settling]} -gt 0 ]] && settling=" · ${n[settling]} settling"
+  [[ ${n[paused]} -gt 0 ]] && settling+=" · ${n[paused]} paused"
   TICK_RESULT="${n[reviewed]} reviewed · ${n[current]} up to date$settling · ${n[deferred]} deferred · ${n[failed]} failed"
   printf '\npr-reviewer · %s reviewed · %s up to date%s%s · %s deferred · %s failed\n' \
     "${n[reviewed]}" "${n[current]}" "$hint" "$settling" "${n[deferred]}" "${n[failed]}" >&2

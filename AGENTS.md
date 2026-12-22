@@ -38,11 +38,18 @@
   `./verify_isolation.sh` run as evidence.
 - Never call `gh pr review --approve`. Comments only.
 - Review state lives in the comment body; GitHub is the only source of truth.
-  Add no local state file.
+  Add no local state file. The one exception is retry timing for a failed Guide,
+  under `$XDG_STATE_HOME/pr-reviewer-guide-retry`: it says when to try again,
+  never what a review found, and losing it only means an earlier retry.
 - Keep exactly one comment per persona per pull request, plus one summary and,
   when `PR_AGENT_JOBS` is set, one pr-agent advisory. The advisory never gates,
   never counts as a reply, and is skipped on public repositories unless
-  `PR_AGENT_PUBLIC` is set.
+  `PR_AGENT_PUBLIC` is set. A failed advisory counts as failed in the tally.
+- Review order is `PRIORITY_FILE`, then newest first, then pull requests whose
+  Guide failed at their current head. Without failures and without that file it
+  is the discovery order, unchanged.
+- Keep 2 x `CONFIG__AI_TIMEOUT` < `PR_AGENT_RUN_TIMEOUT` < `PR_AGENT_TIMEOUT`:
+  pr-agent tries a timed-out call once more. The test suite checks the defaults.
 - `STATUS_DIR` is the dashboard's feed, written through `log_pr` and
   `status_event`. It is display only: never read it back to decide a review, and
   never write findings to it; the dashboard has no login.
