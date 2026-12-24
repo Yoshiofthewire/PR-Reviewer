@@ -21,7 +21,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/review-core.sh
 source "$SCRIPT_DIR/lib/review-core.sh"
 
-MAX_PRS_PER_TICK="${MAX_PRS_PER_TICK:-5}"
+MAX_PRS_PER_TICK="${MAX_PRS_PER_TICK:-25}"
 MAX_DIFF_BYTES="${MAX_DIFF_BYTES:-180000}"
 # Built output the size budget drops first. Brackets, not backslashes: awk -v eats escapes.
 # Extra passes for source that does not fit; past this the review cannot clear.
@@ -29,16 +29,19 @@ MAX_REVIEW_PASSES="${MAX_REVIEW_PASSES:-5}"
 # Seconds before the first retry of a hardware-key refusal; the second waits twice that.
 CODEX_REFUSAL_WAIT="${CODEX_REFUSAL_WAIT:-15}"
 GENERATED_PATHS="${GENERATED_PATHS:-(^|/)dist/.*[.](js|css|html|map)$|[.]min[.](js|css)$|[.]map$}"
+# Opt-in branch prefix exclusion (empty by default); applies only to same-repo PRs from trusted authors.
+EXCLUDE_BRANCH_PREFIXES="${EXCLUDE_BRANCH_PREFIXES-}"
+EXCLUDE_BRANCH_AUTHORS="${EXCLUDE_BRANCH_AUTHORS-}"
 REVIEW_BACKEND="${REVIEW_BACKEND:-codex}"
-CODEX_MODEL="${CODEX_MODEL:-gpt-6.1-sol}"
+CODEX_MODEL="${CODEX_MODEL:-gpt-6.3-astra}"
 CLAUDE_MODEL="${CLAUDE_MODEL:-claude-opus-5-5}"
-REASONING_EFFORT="${REASONING_EFFORT:-high}"
+REASONING_EFFORT="${REASONING_EFFORT:-medium}"
 SECURITY_SKILL_FILE="${SECURITY_SKILL_FILE:-${CODEX_HOME:-$HOME/.codex}/skills/security-audit/SKILL.md}"
 REVIEW_MODEL="$CODEX_MODEL"
 [[ $REVIEW_BACKEND == claude ]] && REVIEW_MODEL="$CLAUDE_MODEL"
 GH_PAUSE="${GH_PAUSE:-60}"
-SETTLE_SECONDS="${SETTLE_SECONDS:-300}"
-REVIEW_JOBS="${REVIEW_JOBS:-3}"
+SETTLE_SECONDS="${SETTLE_SECONDS:-60}"
+REVIEW_JOBS="${REVIEW_JOBS:-8}"
 
 # Set to route Codex through an OpenAI-compatible gateway, keyed by CODEX_API_KEY.
 # Claude reads ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN on its own.
@@ -120,7 +123,7 @@ start_status_feed() {
   tail -n 200 "$STATUS_DIR/history.jsonl" >"$STATUS_DIR/history.tmp" &&
     mv "$STATUS_DIR/history.tmp" "$STATUS_DIR/history.jsonl" || return 1
   : >"$STATUS_DIR/events.jsonl" || return 1
-  status_event tick '' "${TICK_SECONDS:-120} $SETTLE_SECONDS"
+  status_event tick '' "${TICK_SECONDS:-30} $SETTLE_SECONDS"
 }
 
 # The dashboard's feed: this tick's decisions, one JSON object per line.
@@ -864,7 +867,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   local head_sha comments threads reviews replies newest dir persona pc body_text
   local -a parts
   local prior url out verdict body stripped report_ref summary truncated="" omitted omitted_source="" incomplete="" extra i k passed changed rc=0 repo_json
-  local t0 meta updated age fp base_sha advisory="" guide
+  local t0 meta updated age fp base_sha head_ref="" is_cross="" pr_author="" advisory="" guide
   # Fixed once: background reviews share $$, and $BASHPID changes inside $(...).
   local tag=$BASHPID
   local -A VERDICTS=() ST_HEAD=() ST_SEEN=() ST_FP=() BODY=() URL=()
@@ -872,10 +875,14 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
 
   # Read once. The fingerprint, checkout, and diff all derive from these SHAs,
   # so a push mid-tick cannot pair one revision's review with another's head.
-  meta=$(gh pr view --repo "$repo" "$number" --json headRefOid,updatedAt,baseRefOid \
-    --jq '[.headRefOid, .updatedAt, .baseRefOid] | join("|")') || return 1
+  meta=$(gh pr view --repo "$repo" "$number" --json headRefOid,updatedAt,baseRefOid,headRefName,isCrossRepository,author \
+    --jq '[.headRefOid, .updatedAt, .baseRefOid, (.headRefName // ""), (.isCrossRepository != false | tostring), (.author.login // "")] | join("|")') || return 1
   # "|", not a tab: read merges runs of whitespace separators, shifting fields.
-  IFS='|' read -r head_sha updated base_sha <<<"$meta"
+  IFS='|' read -r head_sha updated base_sha head_ref is_cross pr_author <<<"$meta"
+  if [[ $is_cross == false ]] && author_trusted_for_branch_skip "$pr_author" "$runner" && branch_excluded "$head_ref"; then
+    log_pr skip "$repo#$number" "same-repo branch $head_ref by trusted author $pr_author matches EXCLUDE_BRANCH_PREFIXES"
+    return 7
+  fi
   repo_json=$(gh repo view "$repo" --json isPrivate) || return 1
   IS_PUBLIC=$(visibility_flag "$repo_json")
   comments=$(gh api --paginate "repos/$repo/issues/$number/comments") || return 1
@@ -1147,7 +1154,7 @@ main() {
 }
 
 result_key() { # result_key <review_pr-rc>
-  case $1 in 0) echo reviewed ;; 2) echo current ;; 3) echo settling ;; 6) echo paused ;; *) echo failed ;; esac
+  case $1 in 0) echo reviewed ;; 2) echo current ;; 3) echo settling ;; 6) echo paused ;; 7) echo excluded ;; *) echo failed ;; esac
 }
 
 # A failed Guide has its own log line. FAILED would also mark the persona's
@@ -1203,13 +1210,36 @@ order_prs() { # order_prs <tsv-of-prs>; prints the same lines
   return 0
 }
 
+# Reap any finished background review PIDs without head-of-line blocking on the
+# oldest job. When wait_for_slot=1 and every slot is still running, sleeps
+# briefly until at least one job completes.
+reap_finished_pids() { # reap_finished_pids <wait_for_slot 0|1>
+  local wait_for_slot="$1" pid still=() reaped=0 k
+  while :; do
+    still=()
+    reaped=0
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        still+=("$pid")
+      else
+        wait "$pid"
+        k=$(result_key $?)
+        n[$k]=$((n[$k] + 1))
+        reaped=1
+      fi
+    done
+    pids=("${still[@]}")
+    [[ $wait_for_slot -eq 0 || $reaped -eq 1 || ${#pids[@]} -lt $REVIEW_JOBS ]] && break
+    sleep 0.2
+  done
+}
+
 # The cap lives here, not in discovery. Each PR is first checked in order,
 # which spends no tokens, so only PRs that really need a review take a slot or
-# are deferred. Reviews run REVIEW_JOBS at a time.
+# are deferred. Reviews run REVIEW_JOBS at a time without head-of-line blocking.
 review_queue() { # review_queue <runner-login> <tsv-of-prs>
   local runner="$1" prs="$2" repo number prc k pid launched=0 hint="" settling=""
-  local -A n=([reviewed]=0 [current]=0 [settling]=0 [paused]=0 [deferred]=0 [failed]=0)
-  # Waited on by PID, oldest first: `wait -n` misses jobs bash already cleaned up.
+  local -A n=([reviewed]=0 [current]=0 [settling]=0 [paused]=0 [excluded]=0 [deferred]=0 [failed]=0)
   local pids=()
   prs=$(order_prs "$prs")
   [[ -n $prs ]] && while IFS=$'\t' read -r repo number _ _; do
@@ -1229,7 +1259,7 @@ review_queue() { # review_queue <runner-login> <tsv-of-prs>
       continue
     fi
     if [[ ${#pids[@]} -ge $REVIEW_JOBS ]]; then
-      wait "${pids[0]}"; k=$(result_key $?); n[$k]=$((n[$k] + 1)); pids=("${pids[@]:1}")
+      reap_finished_pids 1
     fi
     (
       review_pr "$repo" "$number" "$runner"
@@ -1247,6 +1277,7 @@ review_queue() { # review_queue <runner-login> <tsv-of-prs>
   [[ ${n[current]} -gt 0 && -z ${VERBOSE:-} ]] && hint=" (VERBOSE=1 to list)"
   [[ ${n[settling]} -gt 0 ]] && settling=" · ${n[settling]} settling"
   [[ ${n[paused]} -gt 0 ]] && settling+=" · ${n[paused]} paused"
+  [[ ${n[excluded]} -gt 0 ]] && settling+=" · ${n[excluded]} skipped"
   TICK_RESULT="${n[reviewed]} reviewed · ${n[current]} up to date$settling · ${n[deferred]} deferred · ${n[failed]} failed"
   printf '\npr-reviewer · %s reviewed · %s up to date%s%s · %s deferred · %s failed\n' \
     "${n[reviewed]}" "${n[current]}" "$hint" "$settling" "${n[deferred]}" "${n[failed]}" >&2

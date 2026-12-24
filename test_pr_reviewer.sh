@@ -246,7 +246,11 @@ PATH="$STUB/bin:$PATH"
 # shellcheck source=pr-reviewer.sh
 source ./pr-reviewer.sh
 eq "Codex is the default backend" codex "$REVIEW_BACKEND"
-eq "6.1 Sol is the default model" gpt-6.1-sol "$CODEX_MODEL"
+eq "6.3 Astra is the default model" gpt-6.3-astra "$CODEX_MODEL"
+eq "medium is the default reasoning effort" medium "$REASONING_EFFORT"
+eq "default settle window is 60s" 60 "$SETTLE_SECONDS"
+eq "default per-tick cap is 25" 25 "$MAX_PRS_PER_TICK"
+eq "default parallel review jobs is 8" 8 "$REVIEW_JOBS"
 parse_args --backend claude
 eq "--backend overrides the environment" claude "$REVIEW_BACKEND"
 eq "--backend claude signs as Claude" "$CLAUDE_MODEL" "$REVIEW_MODEL"
@@ -919,8 +923,29 @@ echo "$*" >>"$STUB_GH_LOG"
 case "$1 $2" in
   "pr view")
     [[ -n ${STUB_VIEW_FAIL:-} ]] && exit 1
-    [[ $* == *'--jq .headRefOid' ]] && { echo "$STUB_HEAD_SHA"; exit 0; }
-    printf '%s|%s|%s\n' "$STUB_HEAD_SHA" "${STUB_UPDATED:-}" "${STUB_BASE_SHA:-base123}" ;;
+    jq_expr=""
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ ${args[i]} == --jq ]]; then
+        jq_expr="${args[i+1]}"
+        break
+      fi
+    done
+    cross_json="${STUB_CROSS_REPO:-false}"
+    [[ $cross_json == null || $cross_json == true || $cross_json == false ]] || cross_json="true"
+    json=$(jq -n \
+      --arg head "$STUB_HEAD_SHA" \
+      --arg updated "${STUB_UPDATED:-}" \
+      --arg base "${STUB_BASE_SHA:-base123}" \
+      --arg ref "${STUB_HEAD_REF:-feat/test}" \
+      --argjson cross "$cross_json" \
+      --arg author "${STUB_PR_AUTHOR:-yoshi}" \
+      '{headRefOid:$head, updatedAt:$updated, baseRefOid:$base, headRefName:$ref, isCrossRepository:$cross, author:{login:$author}}')
+    if [[ -n $jq_expr ]]; then
+      jq -r "$jq_expr" <<<"$json"
+    else
+      printf '%s\n' "$json"
+    fi ;;
   "repo view") echo "$STUB_REPO_JSON" ;;
   # The three reply endpoints answer separately: a stub that returned the same
   # file for all of them would hide a caller that fetched the wrong one.
@@ -1103,11 +1128,31 @@ STUB_FILES_FILE="$STUB/files1.tsv" STUB_COMMENTS_FILE="$STUB/comments-carry-secu
   STUB_POST_FAIL=1 DRY_RUN="" rc "check mode reports a failed carry" 1 review_pr yoshi/alpha 1 yoshi check
 
 : >"$STUB_CLAUDE_LOG"
-STUB_UPDATED=$(jq -rn 'now - 60 | todate') rc "a PR changed a minute ago is settling" 3 \
+STUB_UPDATED=$(jq -rn 'now - 10 | todate') rc "a PR changed recently is settling" 3 \
   review_pr yoshi/alpha 1 yoshi
 STUB_UPDATED=$(jq -rn 'now - 60 | todate') SETTLE_SECONDS=30 rc "a PR quiet past the window is reviewed" 0 \
   review_pr yoshi/alpha 1 yoshi
 STUB_UPDATED=not-a-date rc "an unreadable updatedAt does not block a review" 0 review_pr yoshi/alpha 1 yoshi
+
+# --- EXCLUDE_BRANCH_PREFIXES end-to-end review_pr gate (opt-in, same-repo trusted author only) ---
+echo '[]' >"$STUB/empty-comments.json"
+export STUB_HEAD_REF="" STUB_CROSS_REPO="" STUB_PR_AUTHOR=""
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  EXCLUDE_BRANCH_PREFIXES="" rc "matching branch is reviewed when EXCLUDE_BRANCH_PREFIXES is empty" 4 \
+  review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="true" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "cross-repo PR with matching branch is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="null" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "PR with missing/null isCrossRepository fails closed and is reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="false" STUB_PR_AUTHOR="outsider" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "same-repo PR from untrusted author is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="false" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "same-repo PR from trusted author with configured prefix is skipped (rc 7)" 7 review_pr yoshi/alpha 1 yoshi check
+EXCLUDE_BRANCH_PREFIXES="" STUB_HEAD_REF="" STUB_CROSS_REPO="" STUB_PR_AUTHOR=""
 
 # --- review_pr: source over the budget is reviewed in extra passes, never assumed ---
 cp "$STUB/bin/claude" "$STUB/claude.saved"
@@ -1292,7 +1337,7 @@ PR_AGENT_JOBS="$STUB/gjobs"; mkdir -p "$PR_AGENT_JOBS"
 PERSONA_ORDER=()
 rc "Guide only: a head without a Guide is due" 4 guide_pr check
 eq "a check never runs the Guide" 0 "$(guide_calls)"
-STUB_UPDATED=$(jq -rn 'now - 60 | todate') rc "Guide only: a busy PR settles first" 3 guide_pr
+STUB_UPDATED=$(jq -rn 'now - 10 | todate') rc "Guide only: a busy PR settles first" 3 guide_pr
 contains "and says so" "$(cat "$STUB/guide.err")" 'wait    yoshi/alpha#1'
 rc "Guide only: a posted Guide counts as reviewed" 0 guide_pr
 eq "the Guide ran for the current head" 'yoshi/alpha#1 guidesha1' "$(cat "$GUIDE_LOG")"
@@ -1792,7 +1837,7 @@ mkdir -p "$STUB/ojobs/job.a/repo" "$STUB/ojobs/job.b/repo" "$STUB/ojobs/job.c/re
 touch -t 202001010003 "$STUB/ojobs/job.a/ready"
 touch -t 202001010001 "$STUB/ojobs/job.b/ready"
 touch -t 202001010002 "$STUB/ojobs/job.c/ready"
-WORKERLOG=$(PR_AGENT_JOBS="$STUB/ojobs" CONFIG__AI_TIMEOUT=300 ./pr-agent-worker.sh 2>&1)
+WORKERLOG=$(PR_AGENT_JOBS="$STUB/ojobs" PR_AGENT_JOBS_CONCURRENCY=1 CONFIG__AI_TIMEOUT=300 ./pr-agent-worker.sh 2>&1)
 eq "the worker takes jobs in the order they became ready" 'job.b job.c job.a' "$(paste -sd' ' "$STUB_PY_LOG")"
 eq "limits that fit are not mentioned" '' "$WORKERLOG"
 rm "$STUB"/ojobs/job.*/done
@@ -1815,7 +1860,7 @@ eq ".env.example matches compose.yaml" "$AI_LIMIT $RUN_LIMIT $WAIT_LIMIT" \
 # --- status feed for the dashboard ---
 STATUS_DIR="$STUB/status"; mkdir -p "$STATUS_DIR"
 start_status_feed
-eq "a scan opens the feed with its timings" "120 $SETTLE_SECONDS" "$(jq -r 'select(.a == "tick").d' "$STATUS_DIR/events.jsonl")"
+eq "a scan opens the feed with its timings" "30 $SETTLE_SECONDS" "$(jq -r 'select(.a == "tick").d' "$STATUS_DIR/events.jsonl")"
 log_pr check 'yoshi/alpha#7' 'a "quoted" <b>title</b>' 2>/dev/null
 log_pr '' 'yoshi/alpha#7' 'security: running security-audit (codex/high)…' 2>/dev/null
 log_pr '' 'yoshi/alpha#7' 'security: cleared after 30s' 2>/dev/null
@@ -1914,6 +1959,32 @@ eq "installer fails closed when service query fails" 1 $?
 XDG_CONFIG_HOME="$STUB/good-config" XDG_STATE_HOME="$STUB/good-state" ./install.sh >/dev/null 2>&1
 eq "installer works when dedicated service is absent" 0 $?
 contains "installer enables the timer when safe" "$(cat "$INSTALL_SYSTEMCTL_LOG")" 'enable --now pr-reviewer.timer'
+
+# --- EXCLUDE_BRANCH_PREFIXES filtering (opt-in, same-repo trusted author only) ---
+eq "EXCLUDE_BRANCH_PREFIXES defaults to empty" "" "$EXCLUDE_BRANCH_PREFIXES"
+# shellcheck disable=SC2034  # used by branch_excluded in lib/review-core.sh
+EXCLUDE_BRANCH_PREFIXES="chore/cleanup-, dependabot/"
+rc "cleanup branch matches prefix denylist" 0 branch_excluded "chore/cleanup-artifacts-gitignore"
+rc "dependabot branch matches prefix denylist" 0 branch_excluded "dependabot/go_modules/foo"
+rc "feature branch is not excluded" 1 branch_excluded "feat/login-fix"
+rc "empty prefix list excludes nothing" 1 env EXCLUDE_BRANCH_PREFIXES="" bash -c 'source ./lib/review-core.sh && branch_excluded "chore/cleanup-artifacts"'
+EXCLUDE_BRANCH_PREFIXES=""
+
+# --- review_queue reaps any finished slot without head-of-line blocking ---
+HOL_LOG="$STUB/hol.log"
+: >"$HOL_LOG"
+review_pr() {
+  if [[ ${4:-} == check ]]; then return 4; fi
+  case "$2" in
+    1) sleep 1.2; echo "1" >>"$HOL_LOG" ;;
+    2) sleep 0.1; echo "2" >>"$HOL_LOG" ;;
+    3) echo "3" >>"$HOL_LOG" ;;
+  esac
+  return 0
+}
+HOL_QUEUE=$(printf 'yoshi/a\t1\t2026-08-26T10:00:00Z\tSlow\nyoshi/a\t2\t2026-08-26T10:00:00Z\tFast\nyoshi/a\t3\t2026-08-26T10:00:00Z\tThird\n')
+SCAN_ALL=1 REVIEW_JOBS=2 review_queue yoshi "$HOL_QUEUE" 2>/dev/null
+eq "fast PR #3 finishes before slow PR #1 when slot #2 frees" "2 3 1" "$(tr '\n' ' ' <"$HOL_LOG" | sed 's/ $//')"
 
 [[ $fails -eq 0 ]] || { echo "$fails check(s) failed" >&2; exit 1; }
 echo "all checks passed"

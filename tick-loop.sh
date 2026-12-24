@@ -6,6 +6,6 @@ set -uo pipefail
 trap 'exit 0' TERM INT
 while :; do
   "$@" || echo "tick-loop · $1 exited $?" >&2
-  sleep "${TICK_SECONDS:-120}" &
+  sleep "${TICK_SECONDS:-30}" &
   wait $!
 done
