@@ -748,6 +748,7 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
     if [[ -e $job/done && -f $job/exit-code && $(cat "$job/exit-code") == 0 && -s $job/review.md ]] && ! grep -q "Failed to review PR" "$job/review.md"; then
       {
         printf '<!-- pr-reviewer advisory=pr-agent head=%s -->\n' "$head"
+        printf '_Reviewed head: `%s`_\n\n' "${head:0:8}"
         cat "$job/review.md"
         printf '\n\n---\nAdvisory only: this comment never gates the pull request.\n%s\n' \
           "$(signature "$PR_AGENT_MODEL" pr-agent)"
@@ -767,7 +768,7 @@ advise_pr_agent() { # advise_pr_agent <repo> <number> <head-sha> <base-sha> <com
         printf 'pr-agent: excluded files for %s#%s: %s\n' "$repo" "$number" "$(jq -c . <<<"$excluded")" >&2
         {
           printf '<!-- pr-reviewer advisory=pr-agent head=%s result=skipped -->\n' "$head"
-          printf '## Guide skipped — no analyzable files\n\n'
+          printf '## Guide skipped — no analyzable files (`%s`)\n\n' "${head:0:8}"
           printf 'No review was performed. %s changed file(s) were excluded by reviewer filters or could not be read as text. See the pull request Files tab for the file list.\n' "$excluded_count"
           printf '\n---\nAdvisory only: this is not a clearance and does not satisfy a review gate.\n%s\n' "$(signature "$PR_AGENT_MODEL" pr-agent)"
         } >"$job/body"
@@ -956,8 +957,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
       kept+=("$persona")
       continue
     fi
-    body="$(state_emit "$persona" "$head_sha" "${ST_SEEN[$persona]}" "${VERDICTS[$persona]}" "$fp")"
-    body+=$'\n'"${BODY[$persona]#*$'\n'}"
+    body=$(carry_comment_body "$persona" "$head_sha" "${ST_SEEN[$persona]}" "${VERDICTS[$persona]}" "$fp" "${BODY[$persona]}")
     out=$(mktemp) || return 1
     printf '%s\n' "$body" >"$out"
     if upsert_comment "$repo" "$number" "${URL[$persona]}" "$out"; then

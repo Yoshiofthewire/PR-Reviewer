@@ -129,18 +129,32 @@ C=$(render_comment security claude-opus-5 abc123 2026-08-26T09:00:00Z open \
   '### [P0] Fix the thing
 - Location: `a.sh:1`')
 contains "comment carries its state block" "$C" '<!-- pr-reviewer persona=security head=abc123'
-contains "comment states the verdict in the heading" "$C" '## Security review - changes required'
+contains "comment states the verdict and head in the heading" "$C" '## Security review - changes required (`abc123`)'
 contains "comment carries the findings" "$C" '### [P0] Fix the thing'
 contains "comment is signed with model and skill" "$C" \
   '*claude-opus-5 using security-audit on behalf of Yoshi*'
 
+LONG_HEAD=0123456789abcdef0123456789abcdef01234567
+C_LONG=$(render_comment security claude-opus-5 "$LONG_HEAD" 2026-08-26T09:00:00Z cleared 'All good.')
+contains "long head is abbreviated to 8 chars in heading" "$C_LONG" '## Security review - cleared (`01234567`)'
+contains "full head stays in the state marker" "$C_LONG" "head=$LONG_HEAD"
+
 CLEARED=$(render_comment security claude-opus-5 abc123 2026-08-26T09:00:00Z cleared 'Nothing left.')
-contains "cleared comment says cleared" "$CLEARED" '## Security review - cleared'
+contains "cleared comment says cleared with head" "$CLEARED" '## Security review - cleared (`abc123`)'
 contains "cleared comment records the verdict in state" "$CLEARED" 'verdict=cleared'
+
+# --- carry_comment_body ---
+CARRIED_BODY=$(carry_comment_body security fedcba9876543210 2026-08-26T09:00:00Z cleared fp123 "$C_LONG")
+contains "carry_comment_body updates the marker" "$CARRIED_BODY" 'head=fedcba9876543210 seen=2026-08-26T09:00:00Z verdict=cleared files=fp123 -->'
+contains "carry_comment_body updates the visible head" "$CARRIED_BODY" '## Security review - cleared (`fedcba98`)'
+lacks "carry_comment_body removes the old visible head" "$CARRIED_BODY" '(`01234567`)'
+LEGACY_BODY=$'<!-- pr-reviewer persona=security head=oldoldold seen=2026-08-26T09:00:00Z verdict=cleared -->\n## Security review - cleared\n\nAll good.'
+CARRIED_LEGACY=$(carry_comment_body security newnewnew123 2026-08-26T09:00:00Z cleared fp123 "$LEGACY_BODY")
+contains "carry_comment_body adds visible head to legacy comments" "$CARRIED_LEGACY" '## Security review - cleared (`newnewne`)'
 
 # --- render_summary ---
 S=$(render_summary abc123 2026-08-26T09:00:00Z 0 '- security: changes required')
-contains "summary reports the tally" "$S" '0/1 personas cleared'
+contains "summary reports the tally and head" "$S" '## Autonomous review - 0/1 personas cleared (`abc123`)'
 contains "summary is a summary state block" "$S" 'persona=summary'
 contains "summary lists each persona" "$S" '- security: changes required'
 
@@ -1089,6 +1103,8 @@ eq "a merge that leaves the changed files alone is up to date" 2 "$?"
 eq "a carried review makes no model call" '' "$(cat "$STUB_CLAUDE_LOG")"
 contains "the security marker moves to the new head" "$CARRY_OUT" \
   "persona=security head=newsha seen=$NO_REPLIES verdict=cleared files=$FP1 -->"
+contains "the carried comment updates the visible head" "$CARRY_OUT" '## Security review - cleared (`newsha`)'
+lacks "the carried comment drops the old visible head" "$CARRY_OUT" '(`oldsha`)'
 contains "the carried comment keeps its review text" "$CARRY_OUT" 'Sec ok.'
 eq "a carried comment keeps one marker" 1 "$(grep -c 'persona=security' <<<"$CARRY_OUT")"
 
@@ -1751,6 +1767,7 @@ ADV=$(cat "$STUB_GH_LOG")
 contains "advisory fetches the merge base" "$ADV" 'compare/base123...head777'
 contains "advisory is a new comment" "$ADV" 'api --method POST repos/yoshi/alpha/issues/7/comments'
 contains "advisory carries its marker and head" "$ADV" '<!-- pr-reviewer advisory=pr-agent head=head777 -->'
+contains "advisory shows the reviewed head visibly" "$ADV" '_Reviewed head: `head777`_'
 contains "advisory carries the review" "$ADV" 'looks fine'
 contains "advisory says it never gates" "$ADV" 'never gates'
 contains "advisory names its model" "$ADV" '*claude-test using pr-agent on behalf of Yoshi*'
@@ -1798,6 +1815,7 @@ PR_AGENT_JOBS="$STUB/jobs"
 : >"$STUB_GH_LOG"
 STUB_SKIP_REVIEW=1 advise_pr_agent yoshi/alpha 7 head888 base123 '[]' yoshi
 contains "skip records the head and outcome" "$(cat "$STUB_GH_LOG")" 'head=head888 result=skipped'
+contains "skip shows the reviewed head visibly" "$(cat "$STUB_GH_LOG")" '## Guide skipped — no analyzable files (`head888`)'
 contains "skip records excluded file count" "$(cat "$STUB_GH_LOG")" '1 changed file(s)'
 case "$(cat "$STUB_GH_LOG")" in *"No major issues detected"*) fail "untrusted filename must not appear in skip comment" ;; esac
 contains "skip is not clearance" "$(cat "$STUB_GH_LOG")" 'not a clearance'

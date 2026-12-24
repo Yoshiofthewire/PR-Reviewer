@@ -68,6 +68,10 @@
   `<model> using <skill> on behalf of Yoshi` and never write as though Yoshi
   authored the text. This covers persona comments, the summary, and any ad-hoc
   note a run adds; a reader must never have to guess whether a human wrote it.
+  Persona, summary, and pr-agent advisory comments must also display the
+  reviewed head's 8-character short SHA visibly (and keep it updated when
+  carrying a comment forward) so readers can confirm head currency without
+  reading raw HTML markers.
 - On public repositories the `security` persona publishes severity and file only.
   The unredacted finding goes to the hand-off board when `HANDOFF_URL` and
   `HANDOFF_TOKEN` are set, and to a mode-600 local file otherwise, on a board
