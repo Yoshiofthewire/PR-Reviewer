@@ -876,7 +876,7 @@ review_pr() { # review_pr <repo> <number> <runner-login> [check]
   # Read once. The fingerprint, checkout, and diff all derive from these SHAs,
   # so a push mid-tick cannot pair one revision's review with another's head.
   meta=$(gh pr view --repo "$repo" "$number" --json headRefOid,updatedAt,baseRefOid,headRefName,isCrossRepository,author \
-    --jq '[.headRefOid, .updatedAt, .baseRefOid, (.headRefName // ""), (.isCrossRepository // true | tostring), (.author.login // "")] | join("|")') || return 1
+    --jq '[.headRefOid, .updatedAt, .baseRefOid, (.headRefName // ""), (.isCrossRepository != false | tostring), (.author.login // "")] | join("|")') || return 1
   # "|", not a tab: read merges runs of whitespace separators, shifting fields.
   IFS='|' read -r head_sha updated base_sha head_ref is_cross pr_author <<<"$meta"
   if [[ $is_cross == false ]] && author_trusted_for_branch_skip "$pr_author" "$runner" && branch_excluded "$head_ref"; then

@@ -923,9 +923,29 @@ echo "$*" >>"$STUB_GH_LOG"
 case "$1 $2" in
   "pr view")
     [[ -n ${STUB_VIEW_FAIL:-} ]] && exit 1
-    [[ $* == *'--jq .headRefOid' ]] && { echo "$STUB_HEAD_SHA"; exit 0; }
-    printf '%s|%s|%s|%s|%s|%s\n' "$STUB_HEAD_SHA" "${STUB_UPDATED:-}" "${STUB_BASE_SHA:-base123}" \
-      "${STUB_HEAD_REF:-feat/test}" "${STUB_CROSS_REPO:-false}" "${STUB_PR_AUTHOR:-yoshi}" ;;
+    jq_expr=""
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ ${args[i]} == --jq ]]; then
+        jq_expr="${args[i+1]}"
+        break
+      fi
+    done
+    cross_json="${STUB_CROSS_REPO:-false}"
+    [[ $cross_json == null || $cross_json == true || $cross_json == false ]] || cross_json="true"
+    json=$(jq -n \
+      --arg head "$STUB_HEAD_SHA" \
+      --arg updated "${STUB_UPDATED:-}" \
+      --arg base "${STUB_BASE_SHA:-base123}" \
+      --arg ref "${STUB_HEAD_REF:-feat/test}" \
+      --argjson cross "$cross_json" \
+      --arg author "${STUB_PR_AUTHOR:-yoshi}" \
+      '{headRefOid:$head, updatedAt:$updated, baseRefOid:$base, headRefName:$ref, isCrossRepository:$cross, author:{login:$author}}')
+    if [[ -n $jq_expr ]]; then
+      jq -r "$jq_expr" <<<"$json"
+    else
+      printf '%s\n' "$json"
+    fi ;;
   "repo view") echo "$STUB_REPO_JSON" ;;
   # The three reply endpoints answer separately: a stub that returned the same
   # file for all of them would hide a caller that fetched the wrong one.
@@ -1123,6 +1143,9 @@ STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEA
 STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
   STUB_CROSS_REPO="true" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
   rc "cross-repo PR with matching branch is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="null" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "PR with missing/null isCrossRepository fails closed and is reviewed" 4 review_pr yoshi/alpha 1 yoshi check
 STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
   STUB_CROSS_REPO="false" STUB_PR_AUTHOR="outsider" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
   rc "same-repo PR from untrusted author is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
