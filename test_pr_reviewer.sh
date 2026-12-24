@@ -1024,8 +1024,12 @@ lacks "DRY_RUN never invokes gh with --method (test A)" "$(cat "$STUB_GH_LOG")" 
 # CRITICAL C3: on a public repo the full security finding must survive
 # somewhere the operator can read it, even under DRY_RUN, and the comment must
 # name the real path rather than an empty promise.
+EMPTY_REPORT=$(deliver_full_finding yoshi/alpha 2 abc123 cleared $'\n\n')
+contains "empty local report identifies the review" "$(cat "$EMPTY_REPORT")" 'yoshi/alpha#2 - security review cleared'
+contains "empty local report explains no text" "$(cat "$EMPTY_REPORT")" 'The review found nothing and gave no further text.'
 REPORT_PATH_A=$(security_report_path yoshi/alpha 1 abc123)
 [[ -f $REPORT_PATH_A ]] || fail "security report file must exist at $REPORT_PATH_A"
+contains "local finding report has header" "$(cat "$REPORT_PATH_A")" 'yoshi/alpha#1 - security review changes required'
 contains "the local security report holds the unredacted finding" \
   "$(cat "$REPORT_PATH_A" 2>/dev/null)" 'SECRETDETAIL'
 eq "the local security report is owner-readable only" 600 \

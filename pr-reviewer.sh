@@ -597,12 +597,16 @@ post_handoff() { # post_handoff <repo> <number> <head> <verdict> <body>
 # unreachable, or a dry run, which must not write to anything outward-facing.
 # Echoes the reference the comment should name, or nothing if both routes failed.
 deliver_full_finding() { # deliver_full_finding <repo> <number> <head> <verdict> <body>
-  local repo="$1" number="$2" head="$3" verdict="$4" body="$5" url path
+  local repo="$1" number="$2" head="$3" verdict="$4" body="$5" url path report
+  if [[ $verdict == cleared && -z ${body//[[:space:]]/} ]]; then
+    body="The review found nothing and gave no further text."
+  fi
+  report=$(handoff_post_body "$repo" "$number" "$head" "$REVIEW_MODEL" "$verdict" "$body") || return 1
   if [[ -n $HANDOFF_URL && -n $HANDOFF_TOKEN ]]; then
     if [[ -n ${DRY_RUN:-} ]]; then
       echo "would post the full finding for $repo#$number to $HANDOFF_URL/f/$(handoff_slug "$repo" "$number")" >&2
     elif url=$(post_handoff "$repo" "$number" "$head" "$verdict" \
-        "$(handoff_post_body "$repo" "$number" "$head" "$REVIEW_MODEL" "$verdict" "$body")"); then
+        "$report"); then
       echo "full finding for $repo#$number posted to $url" >&2
       printf '%s' "$url"
       return 0
@@ -611,7 +615,7 @@ deliver_full_finding() { # deliver_full_finding <repo> <number> <head> <verdict>
     fi
   fi
   path=$(security_report_path "$repo" "$number" "$head")
-  if write_security_report "$path" "$body"; then
+  if write_security_report "$path" "$report"; then
     echo "security report for $repo#$number written to $path" >&2
     printf '%s' "$path"
     return 0
