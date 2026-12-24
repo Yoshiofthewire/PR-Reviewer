@@ -104,7 +104,7 @@ try {
 
   <h2>Open pull requests</h2>
   <div class="card"><table id="prs-table">
-    <thead><tr><th>Pull request</th><th>State</th><th>Security review</th><th>pr-agent</th></tr></thead>
+    <thead><tr><th>Pull request</th><th>State</th><th>Security review (Daybreak, Usagi)</th><th>Guide (pr-agent)</th></tr></thead>
     <tbody id="prs"></tbody>
   </table></div>
 
@@ -128,8 +128,8 @@ const el = (tag, text, cls) => {
 const emptyRow = (body, text) => { const tr = el("tr"), td = el("td", text, "muted"); td.colSpan = 4; tr.append(td); body.append(tr); };
 const ago = s => s < 90 ? `${Math.max(0, Math.round(s))} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`;
 const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-const lines = async name => {
-  const r = await fetch(`status/${name}.jsonl`, { cache: "no-store" });
+const lines = async (name, dir = "status") => {
+  const r = await fetch(`${dir}/${name}.jsonl`, { cache: "no-store" });
   if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
   return (await r.text()).split("\n").filter(Boolean).map(l => JSON.parse(l));
 };
@@ -210,10 +210,12 @@ function render(events, history) {
     $("result").textContent = end.d.split(" · ")[0];
     $("result-sub").textContent = end.d.split(" · ").slice(1).join(" · ");
     if (due < -2 * every) {
-      alert.textContent = `The scanner has not run for ${ago(now - end.t)}. Check the reviewer container.`;
+      alert.textContent = `The security scanner has not run for ${ago(now - end.t)}. Check pr-reviewer-security on Usagi.`;
       alert.style.display = "block";
     }
   }
+  if (securityFeedMissing) { alert.textContent = "Security feed unavailable; scanner status below is from the Guide host."; alert.style.display = "block"; }
+  if (guideStale && alert.style.display === "none") { alert.textContent = guideStale; alert.style.display = "block"; }
   if (tick && !end) { $("result").textContent = "…"; $("result-sub").textContent = ""; }
 
   const prs = new Map();
@@ -221,6 +223,7 @@ function render(events, history) {
     if (!e.pr) continue;
     const p = prs.get(e.pr) || { pr: e.pr, title: "", note: "", security: "", agent: "" };
     prs.set(e.pr, p);
+    if (e.guide || e.a === "guide") { if (e.a === "guide") p.agent = e.d; continue; }
     if (e.a === "check") p.title = e.d;
     else if (e.d.startsWith("pr-agent: ")) p.agent = e.d.slice(10);
     else if (e.d.startsWith("security: ") && !/unchanged/.test(e.d)) p.security = e.d.slice(10);
@@ -236,6 +239,7 @@ function render(events, history) {
   };
   const body = $("prs");
   body.replaceChildren();
+  for (const p of prs.values()) if (p.state === undefined) p.state = "current";
   const rank = p => (ORDER.indexOf(p.state) + 1) || ORDER.length;
   const shown = [...prs.values()].filter(p => p.state !== "skip").sort((a, b) => rank(a) - rank(b));
   for (const p of shown) {
@@ -243,7 +247,7 @@ function render(events, history) {
     const [label, cls] = STATES[p.state] || [p.state, ""];
     const state = el("td");
     state.append(el("div", label, `state ${cls}`), el("div", note(p), "muted"));
-    tr.append(prLink(p.pr, p.title), state, el("td", ...cell(p.security)), el("td", ...cell(p.agent)));
+    tr.append(prLink(p.pr, p.title), state, el("td", ...cell(p.security)), el("td", p.agent || "—", p.agent ? tone(p.agent) : "muted"));
     body.append(tr);
   }
   if (!shown.length) emptyRow(body, tick && !end ? "Looking for pull requests…" : "Nothing waiting for a review.");
@@ -303,10 +307,28 @@ $("theme").onclick = () => {
 systemDark.addEventListener("change", showTheme);
 showTheme();
 
-let skippedOpen = false, feed = null;
+let skippedOpen = false, feed = null, guideStale = "", securityFeedMissing = false;
+// Security runs on Usagi (its feed is served at usagi/); this host's reviewer runs only the Guide.
+const optional = name => lines(name, "usagi").catch(() => null);
+const isGuide = e => e.a === "guide";
+const byTime = (a, b) => a.t - b.t;
+const merge = (events, history, usagiEvents, usagiHistory) => {
+  const end = events.findLast(e => e.a === "end"), tick = events.find(e => e.a === "tick");
+  const every = tick ? Number(tick.d.split(" ")[0]) : 120;
+  guideStale = end && Date.now() / 1000 - end.t > 3 * every
+    ? `The Guide scanner has not run for ${ago(Date.now() / 1000 - end.t)}. Check the reviewer container.` : "";
+  return [
+    usagiEvents.concat(events.filter(isGuide).map(e => ({ ...e, guide: true }))).sort(byTime),
+    usagiHistory.concat(history).sort(byTime),
+  ];
+};
 async function refresh() {
   try {
-    feed = await Promise.all([lines("events"), lines("history")]);
+    const [events, history, usagiEvents, usagiHistory] = await Promise.all(
+      [lines("events"), lines("history"), optional("events"), optional("history")]);
+    securityFeedMissing = usagiEvents === null;
+    if (securityFeedMissing) guideStale = "";
+    feed = usagiEvents ? merge(events, history, usagiEvents, usagiHistory || []) : [events, history];
     render(...feed);
   } catch (err) {
     $("alert").textContent = `Could not read the reviewer's status: ${err.message}`;

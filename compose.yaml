@@ -82,6 +82,7 @@ services:
       CONFIG__CUSTOM_MODEL_MAX_TOKENS: "200000"
       CONFIG__MAX_MODEL_TOKENS: "120000"
       CONFIG__CUSTOM_REASONING_MODEL: "true"
+      CONFIG__AI_TIMEOUT: "480"
       PR_REVIEWER__REQUIRE_SECURITY_REVIEW: "false"
       PR_REVIEWER__EXTRA_INSTRUCTIONS: >-
         Do not report security vulnerabilities; a separate private security review covers them.
