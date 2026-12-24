@@ -924,7 +924,8 @@ case "$1 $2" in
   "pr view")
     [[ -n ${STUB_VIEW_FAIL:-} ]] && exit 1
     [[ $* == *'--jq .headRefOid' ]] && { echo "$STUB_HEAD_SHA"; exit 0; }
-    printf '%s|%s|%s|%s\n' "$STUB_HEAD_SHA" "${STUB_UPDATED:-}" "${STUB_BASE_SHA:-base123}" "${STUB_HEAD_REF:-feat/test}" ;;
+    printf '%s|%s|%s|%s|%s|%s\n' "$STUB_HEAD_SHA" "${STUB_UPDATED:-}" "${STUB_BASE_SHA:-base123}" \
+      "${STUB_HEAD_REF:-feat/test}" "${STUB_CROSS_REPO:-false}" "${STUB_PR_AUTHOR:-yoshi}" ;;
   "repo view") echo "$STUB_REPO_JSON" ;;
   # The three reply endpoints answer separately: a stub that returned the same
   # file for all of them would hide a caller that fetched the wrong one.
@@ -1112,6 +1113,23 @@ STUB_UPDATED=$(jq -rn 'now - 10 | todate') rc "a PR changed recently is settling
 STUB_UPDATED=$(jq -rn 'now - 60 | todate') SETTLE_SECONDS=30 rc "a PR quiet past the window is reviewed" 0 \
   review_pr yoshi/alpha 1 yoshi
 STUB_UPDATED=not-a-date rc "an unreadable updatedAt does not block a review" 0 review_pr yoshi/alpha 1 yoshi
+
+# --- EXCLUDE_BRANCH_PREFIXES end-to-end review_pr gate (opt-in, same-repo trusted author only) ---
+echo '[]' >"$STUB/empty-comments.json"
+export STUB_HEAD_REF="" STUB_CROSS_REPO="" STUB_PR_AUTHOR=""
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  EXCLUDE_BRANCH_PREFIXES="" rc "matching branch is reviewed when EXCLUDE_BRANCH_PREFIXES is empty" 4 \
+  review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="true" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "cross-repo PR with matching branch is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="false" STUB_PR_AUTHOR="outsider" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "same-repo PR from untrusted author is still reviewed" 4 review_pr yoshi/alpha 1 yoshi check
+STUB_COMMENTS_FILE="$STUB/empty-comments.json" STUB_HEAD_SHA="skipsha1" STUB_HEAD_REF="chore/cleanup-x" \
+  STUB_CROSS_REPO="false" STUB_PR_AUTHOR="yoshi" EXCLUDE_BRANCH_PREFIXES="chore/cleanup-" \
+  rc "same-repo PR from trusted author with configured prefix is skipped (rc 7)" 7 review_pr yoshi/alpha 1 yoshi check
+EXCLUDE_BRANCH_PREFIXES="" STUB_HEAD_REF="" STUB_CROSS_REPO="" STUB_PR_AUTHOR=""
 
 # --- review_pr: source over the budget is reviewed in extra passes, never assumed ---
 cp "$STUB/bin/claude" "$STUB/claude.saved"
@@ -1919,13 +1937,15 @@ XDG_CONFIG_HOME="$STUB/good-config" XDG_STATE_HOME="$STUB/good-state" ./install.
 eq "installer works when dedicated service is absent" 0 $?
 contains "installer enables the timer when safe" "$(cat "$INSTALL_SYSTEMCTL_LOG")" 'enable --now pr-reviewer.timer'
 
-# --- EXCLUDE_BRANCH_PREFIXES filtering ---
+# --- EXCLUDE_BRANCH_PREFIXES filtering (opt-in, same-repo trusted author only) ---
+eq "EXCLUDE_BRANCH_PREFIXES defaults to empty" "" "$EXCLUDE_BRANCH_PREFIXES"
 # shellcheck disable=SC2034  # used by branch_excluded in lib/review-core.sh
 EXCLUDE_BRANCH_PREFIXES="chore/cleanup-, dependabot/"
 rc "cleanup branch matches prefix denylist" 0 branch_excluded "chore/cleanup-artifacts-gitignore"
 rc "dependabot branch matches prefix denylist" 0 branch_excluded "dependabot/go_modules/foo"
 rc "feature branch is not excluded" 1 branch_excluded "feat/login-fix"
 rc "empty prefix list excludes nothing" 1 env EXCLUDE_BRANCH_PREFIXES="" bash -c 'source ./lib/review-core.sh && branch_excluded "chore/cleanup-artifacts"'
+EXCLUDE_BRANCH_PREFIXES=""
 
 # --- review_queue reaps any finished slot without head-of-line blocking ---
 HOL_LOG="$STUB/hol.log"

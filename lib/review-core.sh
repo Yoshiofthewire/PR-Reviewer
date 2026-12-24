@@ -15,7 +15,7 @@ repo_allowed() { # repo_allowed <repo>
 
 # Comma-separated branch prefix denylist (e.g. "chore/cleanup-,dependabot/").
 branch_excluded() { # branch_excluded <branch-name>
-  local branch="$1" prefixes="${EXCLUDE_BRANCH_PREFIXES:-}" p
+  local branch="$1" prefixes="${EXCLUDE_BRANCH_PREFIXES-}" p
   [[ -n $branch && -n $prefixes ]] || return 1
   local -a list=()
   IFS=, read -ra list <<<"$prefixes"
@@ -23,6 +23,22 @@ branch_excluded() { # branch_excluded <branch-name>
     p="${p#"${p%%[![:space:]]*}"}"
     p="${p%"${p##*[![:space:]]}"}"
     [[ -n $p && $branch == "$p"* ]] && return 0
+  done
+  return 1
+}
+
+# Branch exclusions apply only to same-repository PRs from an operator-trusted
+# author (EXCLUDE_BRANCH_AUTHORS, defaulting to the runner login).
+author_trusted_for_branch_skip() { # author_trusted_for_branch_skip <author> <runner>
+  local author="$1" runner="$2" allowed="${EXCLUDE_BRANCH_AUTHORS-}" a
+  [[ -n $author ]] || return 1
+  [[ -z $allowed ]] && allowed="$runner"
+  local -a list=()
+  IFS=, read -ra list <<<"$allowed"
+  for a in "${list[@]}"; do
+    a="${a#"${a%%[![:space:]]*}"}"
+    a="${a%"${a##*[![:space:]]}"}"
+    [[ -n $a && ${author,,} == "${a,,}" ]] && return 0
   done
   return 1
 }
