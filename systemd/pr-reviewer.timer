@@ -1,10 +1,10 @@
 [Unit]
-Description=Run the PR reviewer every five minutes
+Description=Run the PR reviewer every minute
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=5min
-AccuracySec=30s
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=15s
 Persistent=true
 
 [Install]

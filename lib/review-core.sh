@@ -13,6 +13,20 @@ repo_allowed() { # repo_allowed <repo>
   return 1
 }
 
+# Comma-separated branch prefix denylist (e.g. "chore/cleanup-,dependabot/").
+branch_excluded() { # branch_excluded <branch-name>
+  local branch="$1" prefixes="${EXCLUDE_BRANCH_PREFIXES:-}" p
+  [[ -n $branch && -n $prefixes ]] || return 1
+  local -a list=()
+  IFS=, read -ra list <<<"$prefixes"
+  for p in "${list[@]}"; do
+    p="${p#"${p%%[![:space:]]*}"}"
+    p="${p%"${p##*[![:space:]]}"}"
+    [[ -n $p && $branch == "$p"* ]] && return 0
+  done
+  return 1
+}
+
 state_emit() { # state_emit <persona> <head> <seen> <verdict> [change-fingerprint]
   printf '<!-- pr-reviewer persona=%s head=%s seen=%s verdict=%s%s -->' "$1" "$2" "$3" "$4" \
     "${5:+ files=$5}"
